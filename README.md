@@ -1,5 +1,12 @@
 # ChargePilot-tide
 
+> [!IMPORTANT]
+> **账号迁移说明**
+>
+> 我的原 GitHub 账号是 [@luoyi0914](https://github.com/luoyi0914)。由于丢失了双重验证（2FA）验证码，我目前无法登录原账号。现在使用的新账号是 [@luoyu0914](https://github.com/luoyu0914)，之前的其他项目也会陆续迁移到这里。
+
+本项目开发使用的软件：[hachimia（GitHub 仓库）](https://github.com/Buddy-Further/hachimia)。
+
 Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过离线 WebUI 查看电池侧功率，按全局、云控分类或单个应用设置充电策略。限流、停充和真旁路是否可用，取决于设备实际暴露的接口。
 
 **[下载安装包](https://github.com/luoyu0914/ChargePilot-tide/releases) · [用户使用教程](docs/USER_GUIDE.md) · [离线教程 HTML](docs/USER_GUIDE.html) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/luoyu0914/ChargePilot-tide/issues)**

@@ -1,6 +1,6 @@
 # ChargePilot-tide 使用教程
 
-适用版本：**v1.1.0-beta.8**（Android Root 模块）　｜　作者：玖清雨「软件hachimia+gpt6.2系」
+适用版本：**v1.1.0-beta.8**（Android Root 模块）　｜　作者：玖清雨「软件hachimia+gpt-6.3-astra」
 
 ChargePilot-tide 用来管理手机**在什么条件下充、充到多少、请求多大电流**。它不能把不支持旁路的手机变成真旁路，也不能保证达到充电器标注的瓦数。不想折腾参数的用户，可以保留默认温控和本机云控分类，只开启自己需要的功能。
 

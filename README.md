@@ -11,7 +11,7 @@ Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过�
 
 **[下载安装包](https://github.com/luoyu0914/ChargePilot-tide/releases) · [用户使用教程](docs/USER_GUIDE.md) · [离线教程 HTML](docs/USER_GUIDE.html) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/luoyu0914/ChargePilot-tide/issues)**
 
-模块作者：**玖清雨「软件hachimia+gpt6.2系」** · 许可证：[GPL-3.0](LICENSE)。此项目基于 [ChargePilot](https://github.com/luoyi0914/ChargePilot)，保留原项目历史和贡献者署名。
+模块作者：**玖清雨「软件hachimia+gpt-6.3-astra」** · 许可证：[GPL-3.0](LICENSE)。此项目基于 [ChargePilot](https://github.com/luoyi0914/ChargePilot)，保留原项目历史和贡献者署名。
 
 > 从原版迁移：请从本仓库 Releases 手动下载 `ChargePilot-tide_v*.zip` 并覆盖安装一次。为保留原有配置，模块 ID 仍是 `charge_pilot`，两者不能并排安装。安装 tide 版后，更新地址指向本仓库。新机型建议先启用 Dry-Run 观察。
 
@@ -169,7 +169,7 @@ make package
 
 ## 项目署名与历史贡献者
 
-**ChargePilot-tide：玖清雨「软件hachimia+gpt6.2系」**
+**ChargePilot-tide：玖清雨「软件hachimia+gpt-6.3-astra」**
 
 - **[luoyi0914](https://github.com/luoyi0914)** — 项目发起、真机测试验证与产品需求定义
 - **[Gemini](https://github.com/gemini-code-assist)** — 架构设计、C 守护进程 / WebUI 联合开发、缺陷审计与测试工程

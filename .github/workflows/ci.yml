@@ -42,13 +42,13 @@ jobs:
             VER=$(grep -E '^version=' module/module.prop | head -n1 | cut -d= -f2 | sed 's/^v//')
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "zip_name=charge_pilot_v${VER}.zip" >> "$GITHUB_OUTPUT"
+          echo "zip_name=ChargePilot-tide_v${VER}.zip" >> "$GITHUB_OUTPUT"
 
           make VERSION="${VER}" daemon
           file module/bin/charged | grep -E 'ARM aarch64.*statically linked'
           make VERSION="${VER}" package
-          unzip -t "charge_pilot_v${VER}.zip"
-          sha256sum "charge_pilot_v${VER}.zip" probe_device.sh module/bin/charged > SHA256SUMS.txt
+          unzip -t "ChargePilot-tide_v${VER}.zip"
+          sha256sum "ChargePilot-tide_v${VER}.zip" probe_device.sh module/bin/charged > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload build artifacts
@@ -68,10 +68,11 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           ZIP="${{ steps.pkg.outputs.zip_name }}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${ZIP}" probe_device.sh SHA256SUMS.txt --clobber
+            echo "Release ${TAG} already exists; keeping its published artifacts."
           else
+            FLAG=(); [[ "$TAG" != *-beta.* ]] || FLAG+=(--prerelease)
             gh release create "${TAG}" \
               "${ZIP}" probe_device.sh SHA256SUMS.txt \
-              --title "ChargePilot ${TAG}" \
-              --generate-notes
+              --title "ChargePilot-tide ${TAG}" \
+              "${FLAG[@]}" --generate-notes
           fi

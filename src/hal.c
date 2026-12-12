@@ -721,13 +721,13 @@ int hal_read_sensors(cp_hal_t *hal, sensor_snapshot_t *out) {
         out->voltage_mv = (volt_raw > 100000) ? (int)(volt_raw / 1000) : (int)volt_raw;
     }
 
-    /* Current (normalize uA/mA and sign) */
+    /* Linux power_supply ABI: current_now is in uA. Normalize to mA and apply polarity. */
     long curr_raw = 0;
     join_sysfs_path(hal, "/sys/class/power_supply/battery/current_now", p, sizeof(p));
     if (read_long_file(p, &curr_raw) == 0) {
+        out->current_valid = true;
         out->raw_current = curr_raw;
-        long abs_raw = (curr_raw < 0) ? -curr_raw : curr_raw;
-        int mag_ma = (abs_raw > 50000) ? (int)(abs_raw / 1000) : (int)abs_raw;
+        int mag_ma = (int)labs(curr_raw / 1000);
 
         /* Auto-learn sign when Charging with noticeable current */
         if (strcmp(out->status, "Charging") == 0 && mag_ma >= 150) {

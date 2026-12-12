@@ -1,12 +1,25 @@
-# ChargePilot
+# ChargePilot-tide
 
-**通用多机型 Android Root（KernelSU / APatch / Magisk）全场景有线与无线充电管理模块**
+Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过离线 WebUI 查看电池侧功率，按全局、云控分类或单个应用设置充电策略。限流、停充和真旁路是否可用，取决于设备实际暴露的接口。
 
-> 作者：**[luoyi0914](https://github.com/luoyi0914) & [Gemini](https://github.com/gemini-code-assist)** · 许可证：**GPL-3.0**
+**[下载安装包](https://github.com/luoyu0914/ChargePilot-tide/releases) · [用户使用教程](docs/USER_GUIDE.md) · [离线教程 HTML](docs/USER_GUIDE.html) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/luoyu0914/ChargePilot-tide/issues)**
 
-ChargePilot 采用 **单一原创静态 ARM64 C 守护进程 (`charged`) + 零依赖纯离线 KernelSU WebUI (`ksu.exec`)** 架构，以最小开销实现用户态充电全权控温与场景自动化，严格不触碰 CPU/GPU 调度与系统性能模式，并在拔线、切入试运行、禁用或卸载时干净恢复原厂默认状态。
+模块作者：**玖清雨「软件hachimia+gpt6.2系」** · 许可证：[GPL-3.0](LICENSE)。此项目基于 [ChargePilot](https://github.com/luoyi0914/ChargePilot)，保留原项目历史和贡献者署名。
+
+> 从原版迁移：请从本仓库 Releases 手动下载 `ChargePilot-tide_v*.zip` 并覆盖安装一次。为保留原有配置，模块 ID 仍是 `charge_pilot`，两者不能并排安装。安装 tide 版后，更新地址指向本仓库。新机型建议先启用 Dry-Run 观察。
 
 ---
+
+## 分应用配置
+
+从 WebUI 的 **策略 → 分类 / 应用** 开始。分类和单个应用都只保存改过的字段：例如导航分类设为 3 A，《某导航》只设温墙；日后修改分类电流，该应用会自动跟随。清空某项覆盖即可恢复继承。
+
+- 策略页按当前 Android 用户的已安装名单搜索，没建过规则也可查找。首次打开会在后台离线读取 APK 名称；包名可立即搜索。未解析到名称的应用显示包名；换机、首次升级后可能需要稍等。名称缓存仅在本机，不创建或修改充电规则。
+- 首次启动只读导入已识别的小米显示云控名单，随后每 6 小时检查一次；不支持的系统仍可手动添加。默认只看已安装应用，云控已移除的历史条目有标记，不会覆盖手动分类或复活已删除的条目。
+- 应用默认按本机当前云控分类继承模板；命中多个当前分类时按用户设定的优先级选一套。没有当前分类才沿用历史云控分类，再回退到旧游戏名单或全局。显式指定分类和「仅跟随全局」仍优先。显示场景不是原厂充电温控规则。新装模块默认不申请伪旁路；自旧版升级时保留旧游戏名单的兼容行为。
+- 锁屏默认回到全局息屏策略。开启保留后，根据与前台应用同一 Android 用户的明确后台定位服务证据延长，否则从上次确认起默认 15 分钟超时。不能仅从进程存活断定导航仍在运行。
+- 夜间例外只允许单个应用显式开启。调高应用或分类的请求上限不等于提高实际电流，不修改厂商热保护。硬红线、SOC 保护和手动停充仍在全局仲裁。
+- 诊断中的 `fg_pkg` 是观测前台，`profile_pkg`、`profile_category` 和 `profile_retained` 才是命中的应用、分类和锁屏保留状态。
 
 ## 核心特性
 
@@ -19,22 +32,25 @@ ChargePilot 采用 **单一原创静态 ARM64 C 守护进程 (`charged`) + 零�
    - 支持 WebUI 快捷档位与滑动条直设目标电流。
    - 提供独立开关 `CC_BYPASS_THERMAL_WALL`：默认 `0`（日常温墙仍兜底限流）；开启 `1` 时跳过日常温墙直冲目标电流，但 `HARD_CUTOFF_TEMP` 硬红线始终生效。
 
-3. **三路旁路直供（有线）**
+3. **有线旁路与游戏限流**
    - 支持 **手动开关**、**前台游戏名单 (`games.list`) 自动触发** 以及 **电量上限旁路维持**（仅在具备真旁路能力时）。
    - 提供 **低电量保底开关 (`BYPASS_LOW_SOC_GUARD`)** 与阈值（默认 `20%`，带 `+2%` 回差防抖），低电先缓充保底，电量达标后再切入旁路。
    - 严格区分 **真旁路 (`TRUE_BYPASS`)**、**厂商/伪旁路 (`PSEUDO_BYPASS`)** 与 **输入挂起 (`INPUT_SUSPEND`)**，绝不把 `input_suspend` 冒充为旁路直供。
 
 4. **电量区间保护 & 跨午夜夜间慢充**
    - `SOC_MAX` / `SOC_MIN` 迟滞停充与最小保持时长 `SOC_MIN_HOLD_SEC`，优先使用有线真旁路，不支持或无线充电时自动回退停充迟滞。
+   - 首页「充电模式快捷切换」中，同一个按钮可停止或开始充电，不改动已设上下限。例如设置 70%～80% 后，可在 75% 提前停充或恢复；到上限仍自动停充，到下限仍按保护设置自动恢复。如果在上限停充后点击「开始充电」，本次可继续充过上限；回到上限以下后，下次到上限仍会停充。下限自动恢复后也可手动停充。未开启区间保护时，手动停充保持到再次点击或拔线。仅在设备支持停充且未启用试运行时可用，高温硬保护始终优先。
    - 支持跨午夜时段（如 `23:00` → `07:00`）自动将充电上限封顶至 `NIGHT_MAX_MA`。
 
 5. **精准亮息屏与前台场景识别**
    - 背光归零快路径零开销判定息屏；亮屏或 OLED AOD 场景通过 `dumpsys power` 精确区分 `Awake` 与 `Dozing`。
    - 前台游戏识别使用轻量 `dumpsys window displays`，所有子进程执行均带 2.5 秒硬超时与自动回收。
 
-6. **零依赖纯离线 4 标签 KSU WebUI**
+6. **零依赖纯离线 KSU WebUI：概览 / 策略 / 诊断**
    - 无需外网 CDN、不常驻 HTTP 服务，通过 `ksu.exec` 读写配置、原子落盘热生效。
-   - 内置实时温度/预测/电流双轴 SVG 趋势图、心跳超时标红告警、硬件能力探测表、手动节点覆写、日志查看与一键导出完整诊断快照 JSON（含日志尾部）。
+   - 概览的温度、温墙、电流与带正负号的功率趋势使用守护进程采样；功率为电池侧电压 × 电流，充入为正、放出为负，不代表整机功耗。旧版历史没有功率数据，不补算。
+   - 概览可一次提交多项临时调整，仅覆盖选中的策略字段，不写配置。守护进程观测外部电源断开满 10 秒才清除，短时重连可保留。手动停充、热保护和 SOC 保持不会被当成断电；保护仍优先，试运行不接受临时指令。
+   - 诊断分开显示模块请求上限、节点回读与电池实测，并保留硬件能力表、手动节点覆写、日志和诊断快照导出。
 
 ---
 
@@ -71,17 +87,26 @@ flowchart TD
 ## 安装与使用
 
 ### 1. 下载与刷入
-1. 前往 [Releases](https://github.com/luoyi0914/ChargePilot/releases) 下载最新 `charge_pilot_v*.zip`。
+1. 前往 [Releases](https://github.com/luoyu0914/ChargePilot-tide/releases) 下载最新 `ChargePilot-tide_v*.zip`。
 2. 在 **KernelSU / APatch / Magisk** 管理器中刷入模块并重启手机。
 3. 覆盖升级会自动保留 `/data/adb/modules/charge_pilot/config.conf` 与 `games.list`。
 4. 已接入 `updateJson`，可在管理器内直接检测后续在线更新。
 
 ### 2. 打开 WebUI
-- **KernelSU / APatch**：在模块列表中直接点击 ChargePilot 的 **WebUI** 按钮。
+- **KernelSU / APatch**：在模块列表中直接点击 ChargePilot-tide 的 **WebUI** 按钮。
 - **Magisk**：可使用兼容 KSU WebUI 的管理器（如 KsuWebUIStandalone）打开模块界面，或直接编辑 `/data/adb/modules/charge_pilot/config.conf`（守护进程会在下一个轮询周期自动热重载）。
 
+### 控制中心：一键开始 / 停止充电
+在支持 **Root Shell 命令**的第三方快捷磁贴或自动化工具中，新建磁贴并设置以下命令（需要为该工具授予 Root 权限）。模块不会自动添加系统磁贴。
+
+```sh
+sh /data/adb/modules/charge_pilot/charge-control.sh toggle
+```
+
+`toggle` 读取守护进程状态，按和首页按钮相同的规则提交开始或停止请求；也可指定 `start` 或 `stop`，重复执行不会反向切换。`status` 只输出当前可执行的动作。状态过期、未插电、试运行或硬保护时不会提交命令。
+
 ### 3. 首次试用建议
-- 首次在新机型上运行，建议先在 WebUI 首页开启 **Dry-Run 试运行**，进入「硬件诊断」页核对探测到的控制节点与能力表，再关闭 Dry-Run 进入正式控温。
+- 首次在新机型上运行，建议先在「策略 → 全局默认」开启并保存 **Dry-Run 试运行**，进入「诊断」页核对探测到的控制节点与能力表，再关闭 Dry-Run 进入正式控温。
 - 也可先下载 Release 中的只读探测脚本 `probe_device.sh` 在 Root Shell 中运行：
   ```sh
   sh probe_device.sh
@@ -103,6 +128,8 @@ flowchart TD
 | `MAX_MA_WIRED` / `MAX_MA_SCREEN_ON` / `MAX_MA_WIRELESS` | `12000` / `6000` / `5000` | 有线息屏 / 有线亮屏 / 无线最大目标电流（mA） |
 | `CC_MA` / `CC_BYPASS_THERMAL_WALL` | `6000` / `0` | 恒流目标电流 / 是否跳过日常温墙（硬红线仍有效） |
 | `BYPASS_MANUAL` / `BYPASS_AUTO_GAME` | `0` / `1` | 手动旁路 / 前台游戏自动旁路 |
+| `GAME_POLICY` / `GAME_MAX_MA` | `bypass` / `2000` | 游戏策略：沿用旁路，或 `current` 仅限制有线电流；游戏上限不会抬高已有温控或夜间限制 |
+| `BYPASS_TEMP_ENABLE` / `BYPASS_TEMP_ON` / `BYPASS_TEMP_OFF` | `0` / `420` / `390` | 温度真旁路（默认关闭）：有线且设备支持真旁路时，42°C 进入，39°C 退出；保留低电和高温保护 |
 | `BYPASS_LOW_SOC_GUARD` / `BYPASS_MIN_SOC` | `1` / `20` | 低电保底开关与最低允许旁路电量（带 `+2%` 回差） |
 | `SOC_LIMIT_ENABLE` / `SOC_MAX` / `SOC_MIN` | `0` / `80` / `70` | 电量区间保护开关与上下限 |
 | `NIGHT_ENABLE` / `NIGHT_START` / `NIGHT_END` / `NIGHT_MAX_MA` | `0` / `23:00` / `07:00` / `2000` | 跨午夜夜间慢充保护 |
@@ -133,7 +160,9 @@ make package
 
 ---
 
-## 作者与贡献者
+## 项目署名与历史贡献者
+
+**ChargePilot-tide：玖清雨「软件hachimia+gpt6.2系」**
 
 - **[luoyi0914](https://github.com/luoyi0914)** — 项目发起、真机测试验证与产品需求定义
 - **[Gemini](https://github.com/gemini-code-assist)** — 架构设计、C 守护进程 / WebUI 联合开发、缺陷审计与测试工程

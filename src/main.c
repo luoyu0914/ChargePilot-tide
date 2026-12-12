@@ -3,6 +3,8 @@
 #include "engine.h"
 #include "hal.h"
 #include "scene.h"
+#include "app_policy.h"
+#include "app_activity.h"
 #include "telemetry.h"
 
 #include <errno.h>
@@ -14,31 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifdef CP_STATIC_GLIBC
-/* Minimal stubs for pure-C static linking without C++ unwind tables */
-void _Unwind_Resume(void *exc) {
-    (void)exc;
-    abort();
-}
-uintptr_t _Unwind_GetCFA(void *ctx) {
-    (void)ctx;
-    return 0;
-}
-int _Unwind_ForcedUnwind(void *exc, void *stop, void *stop_arg) {
-    (void)exc;
-    (void)stop;
-    (void)stop_arg;
-    abort();
-}
-int __gcc_personality_v0(void) {
-    abort();
-}
-__attribute__((weak)) int __system_property_get(const char *name, char *value) {
-    (void)name;
-    if (value) value[0] = '\0';
-    return 0;
-}
-#endif
+
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -50,6 +28,49 @@ static void on_signal(int sig) {
 static bool file_exists(const char *path) {
     struct stat st;
     return (stat(path, &st) == 0);
+}
+
+/* Claim the file by rename so a second tap arriving during the read is
+ * left for the next tick. Only accept the two literal WebUI commands. */
+static charge_action_t take_charge_request(const char *path, const char *claimed) {
+    if (rename(path, claimed) != 0) return CHARGE_NO_ACTION;
+    char buf[8];
+    FILE *fp = fopen(claimed, "r");
+    size_t n = fp ? fread(buf, 1, sizeof(buf), fp) : 0;
+    if (fp) fclose(fp);
+    unlink(claimed);
+    if (n && buf[n - 1] == '\n') --n;
+    if (n == 5 && memcmp(buf, "start", n) == 0) return CHARGE_START;
+    if (n == 4 && memcmp(buf, "stop", n) == 0) return CHARGE_STOP;
+    return CHARGE_NO_ACTION;
+}
+
+/* Claim the producer's atomic rename before reading. Do not follow links or
+ * block on a non-regular request, and read one extra byte to detect oversize. */
+static bool take_session_request(const char *path, const char *claimed, bool accept,
+                                 cp_session_override_t *session) {
+    if (rename(path, claimed) != 0) return false;
+    bool applied = false;
+    if (accept) {
+        int fd = open(claimed, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                char buf[CP_SESSION_REQUEST_MAX + 1];
+                size_t used = 0;
+                while (used < sizeof(buf)) {
+                    ssize_t n = read(fd, buf + used, sizeof(buf) - used);
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n == 0) applied = engine_parse_session_request(buf, used, session);
+                    if (n <= 0) break;
+                    used += (size_t)n;
+                }
+            }
+            close(fd);
+        }
+    }
+    unlink(claimed);
+    return applied;
 }
 
 static int acquire_pid_lock(const char *pid_path) {
@@ -96,7 +117,7 @@ static void sleep_interruptible(int sec) {
 
 static void usage(const char *prog) {
     fprintf(stderr,
-            "ChargePilot daemon v%s\n"
+            "ChargePilot-tide daemon v%s\n"
             "Usage: %s [--moddir DIR] [--sysfs-root DIR] [--once] [--probe-only] [--version]\n",
             CP_VERSION, prog);
 }
@@ -117,7 +138,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--probe-only") == 0) {
             probe_only = true;
         } else if (strcmp(argv[i], "--version") == 0) {
-            printf("ChargePilot %s\n", CP_VERSION);
+            printf("ChargePilot-tide %s\n", CP_VERSION);
             return 0;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
@@ -165,6 +186,20 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    char request_path[CP_MAX_PATH], claimed_path[CP_MAX_PATH];
+    snprintf(request_path, sizeof(request_path), "%s/runtime/charge.request", moddir);
+    snprintf(claimed_path, sizeof(claimed_path), "%s/runtime/charge.processing", moddir);
+    unlink(request_path); /* Do not replay commands from a previous daemon session. */
+    unlink(claimed_path);
+
+    char session_path[CP_MAX_PATH], session_claimed[CP_MAX_PATH];
+    snprintf(session_path, sizeof(session_path), "%s/runtime/session.request", moddir);
+    snprintf(session_claimed, sizeof(session_claimed), "%s/runtime/session.processing", moddir);
+    unlink(session_path);
+    unlink(session_claimed);
+    cp_session_override_t session = CP_SESSION_OVERRIDE_EMPTY;
+    double session_unplug_since_s = -1.0;
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_signal;
@@ -177,12 +212,17 @@ int main(int argc, char **argv) {
     cp_scene_t scene;
     scene_init(&scene, hal.sysfs_root);
 
+    cp_app_policy_t *policy = app_policy_create(moddir);
+    cp_app_activity_t activity;
+    app_activity_init(&activity, hal.sysfs_root);
+    int candidate_user = -1;
+    bool profile_read_failed = false;
     cp_engine_t engine;
     engine_init(&engine);
 
     bool auto_dry_run = !hal_has_writable_control(&hal);
     telemetry_log(&tel, "INFO",
-                  "ChargePilot v%s started (device=%s backend=%s caps=0x%x dry_run=%d auto_dry_run=%d)",
+                  "ChargePilot-tide v%s started (device=%s backend=%s caps=0x%x dry_run=%d auto_dry_run=%d)",
                   CP_VERSION, hal.device, hal.backend_name, hal.caps, cfg.dry_run, auto_dry_run ? 1 : 0);
 
     if (auto_dry_run) {
@@ -194,6 +234,7 @@ int main(int argc, char **argv) {
     engine_decision_t last_dec;
     memset(&last_sens, 0, sizeof(last_sens));
     memset(&last_dec, 0, sizeof(last_dec));
+    engine_report_session(&last_dec, NULL);
     snprintf(last_sens.status, sizeof(last_sens.status), "Unknown");
     snprintf(last_sens.protocol, sizeof(last_sens.protocol), "None");
     arb_state_t prev_state = ARB_UNPLUGGED;
@@ -232,30 +273,84 @@ int main(int argc, char **argv) {
             telemetry_log(&tel, "INFO", "entered Dry-Run mode; restored OEM defaults");
         }
         prev_effective_dry_run = effective_dry_run;
+        if (effective_dry_run) {
+            session = CP_SESSION_OVERRIDE_EMPTY;
+            session_unplug_since_s = -1.0;
+        }
 
+        charge_action_t request = take_charge_request(request_path, claimed_path);
         double now_s = scene_monotonic_sec();
         sensor_snapshot_t sens;
         if (hal_read_sensors(&hal, &sens) != 0 || !sens.valid) {
-            engine_reset_session(&engine);
-            telemetry_log(&tel, "WARN", "sensor read failed; waiting");
+            take_session_request(session_path, session_claimed, false, &session);
+            /* Invalid samples interrupt evidence of a continuous disconnect. */
+            session_unplug_since_s = -1.0;
+            /* An invalid sample is not an unplug event. Keep the session latches
+             * and last applied controls until a valid sample lets us arbitrate. */
+            telemetry_log(&tel, "WARN", "sensor read failed; retaining charging session");
+            engine_decision_t unavailable = last_dec;
+            engine_report_session(&unavailable, &session);
+            unavailable.state = ARB_SENSOR_MISSING;
+            unavailable.next_charge_action = CHARGE_NO_ACTION;
+            snprintf(unavailable.reason, sizeof(unavailable.reason), "%s", request == CHARGE_NO_ACTION ?
+                     "sensor_missing_last_sample_shown" : "request_rejected_sensor_missing");
+            telemetry_write_status(&tel, true, auto_dry_run, &cfg, &hal, &last_sens, &unavailable, SCREEN_UNKNOWN, "");
             if (run_once) break;
-            sleep_interruptible(cfg.poll_sec);
+            sleep_interruptible(engine_session_active(&session) ? 1 : cfg.poll_sec);
             continue;
         }
 
+        bool plugged = sens.src == CHG_SRC_WIRED || sens.src == CHG_SRC_WIRELESS;
+        /* Check the deadline before resetting on a reconnect sample. */
+        if (session_unplug_since_s >= 0.0 && now_s - session_unplug_since_s >= 10.0)
+            session = CP_SESSION_OVERRIDE_EMPTY;
+        if (plugged || !engine_session_active(&session))
+            session_unplug_since_s = -1.0;
+        else if (session_unplug_since_s < 0.0)
+            session_unplug_since_s = now_s;
+        uint32_t session_caps = sens.src == CHG_SRC_WIRELESS ? HAL_CAP_WIRELESS_CURR :
+                                HAL_CAP_WIRED_CURR | HAL_CAP_TRUE_BYPASS;
+        if (take_session_request(session_path, session_claimed,
+                                 !effective_dry_run && plugged && (hal.caps & session_caps), &session)) {
+            telemetry_log(&tel, "INFO", "temporary session override %s",
+                          engine_session_active(&session) ? "updated" : "cleared");
+        }
+
+        if (policy) {
+            int rc = app_policy_reload(policy);
+            if (rc < 0 && !profile_read_failed)
+                telemetry_log(&tel, "WARN", "app profile reload rejected; keeping last valid rules");
+            profile_read_failed = rc < 0;
+        }
         screen_state_t scr = SCREEN_UNKNOWN;
         const char *fg_pkg = "";
         if (sens.src != CHG_SRC_NONE) {
             scr = scene_get_screen(&scene, now_s);
-            bool need_fg = (sens.src == CHG_SRC_WIRED) &&
-                           (scr != SCREEN_IDLE) &&
-                           (cfg.bypass_auto_game != 0) &&
-                           (cfg.games_count > 0);
+            bool need_fg = scr == SCREEN_INTERACTIVE &&
+                           ((policy && app_policy_has_entries(policy)) || cfg.games_count > 0);
             fg_pkg = scene_get_fg_pkg(&scene, now_s, need_fg);
+        } else {
+            scene_get_fg_pkg(&scene, now_s, false);
+        }
+        cp_app_result_t profile = {0};
+        const cp_config_t *effective = &cfg;
+        if (policy) {
+            const char *candidate = app_policy_retained_candidate(policy);
+            if (sens.src != CHG_SRC_NONE && scr == SCREEN_IDLE && candidate && *candidate) {
+                cp_activity_result_t evidence = app_activity_check_user(&activity, candidate, candidate_user, now_s);
+                if (evidence == CP_ACTIVITY_ACTIVE) app_policy_note_active(policy, now_s);
+                else if (evidence == CP_ACTIVITY_ENDED) app_policy_note_ended(policy);
+            } else app_activity_reset(&activity);
+            app_policy_resolve(policy, &cfg, sens.src, scr, fg_pkg, now_s, &profile);
+            if (scr == SCREEN_INTERACTIVE)
+                candidate_user = profile.pkg[0] ? scene.last_fg_user : -1;
+            else if (!profile.retained) candidate_user = -1;
+            effective = &profile.cfg;
         }
 
         engine_input_t in;
         memset(&in, 0, sizeof(in));
+        in.charge_request = effective_dry_run ? CHARGE_NO_ACTION : request;
         in.now_s = now_s;
         in.local_min_of_day = scene_get_local_min_of_day(&scene);
         in.src = sens.src;
@@ -263,13 +358,31 @@ int main(int argc, char **argv) {
         in.soc = sens.soc;
         in.current_ma = sens.charge_ma;
         in.screen = scr;
-        in.fg_pkg = fg_pkg;
+        in.fg_pkg = profile.pkg[0] ? profile.pkg : fg_pkg;
+        in.app_resolved = policy != NULL;
+        in.app_game_trigger = profile.game_trigger;
+        in.app_allow_pseudo = profile.allow_pseudo;
+        in.app_managed = profile.managed;
+        in.app_explicit_cc_skip = profile.explicit_cc_skip;
+        in.session = &session;
+        in.global_cfg = &cfg;
         in.hal_caps = hal.caps;
         in.hal_wired_max_ma = hal.wired_hw_max_ma;
         in.hal_wireless_max_ma = hal.wireless_hw_max_ma;
 
-        engine_decision_t dec = engine_step(&engine, &cfg, &in);
-        hal_apply_decision(&hal, &cfg, &sens, &dec, now_s, effective_dry_run);
+        engine_decision_t dec = engine_step(&engine, effective, &in);
+        snprintf(dec.profile_pkg, sizeof(dec.profile_pkg), "%s", profile.pkg);
+        snprintf(dec.profile_category, sizeof(dec.profile_category), "%s", profile.category);
+        dec.profile_retained = profile.retained;
+        hal_apply_decision(&hal, effective, &sens, &dec, now_s, effective_dry_run);
+        if (!effective_dry_run && dec.want_charge_stop != hal.applied_stop) {
+            snprintf(dec.reason, sizeof(dec.reason), "%s_%s_retry", arb_state_name(dec.state),
+                     dec.want_charge_stop ? "stop_failed" : "resume_failed");
+            dec.state = dec.want_charge_stop ? ARB_STOP_RETRY : ARB_RESUME_RETRY;
+        } else if (!effective_dry_run && dec.want_bypass && (hal.caps & HAL_CAP_TRUE_BYPASS) && !hal.applied_bypass) {
+            snprintf(dec.reason, sizeof(dec.reason), "%s_enable_failed_retry", arb_state_name(dec.state));
+            dec.state = ARB_BYPASS_RETRY; /* Keep the request; HAL retries next poll. */
+        }
 
         if (dec.state != prev_state || dec.target_ma != prev_target_ma) {
             telemetry_log(&tel, "INFO",
@@ -282,8 +395,8 @@ int main(int argc, char **argv) {
             prev_target_ma = dec.target_ma;
         }
 
-        telemetry_write_status(&tel, true, auto_dry_run, &cfg, &hal, &sens, &dec, scr, fg_pkg);
-        if (sens.src != CHG_SRC_NONE || run_once) {
+        telemetry_write_status(&tel, true, auto_dry_run, effective, &hal, &sens, &dec, scr, fg_pkg);
+        if ((sens.valid && (sens.src != CHG_SRC_NONE || sens.current_valid)) || run_once) {
             telemetry_append_history(&tel, &sens, &dec);
         }
 
@@ -292,15 +405,18 @@ int main(int argc, char **argv) {
 
         if (run_once) break;
         int wait_s = (sens.src == CHG_SRC_NONE) ? cfg.unplug_poll_sec : cfg.poll_sec;
+        if (session_unplug_since_s >= 0.0 && wait_s > 1) wait_s = 1;
         sleep_interruptible(wait_s);
     }
 
     /* Always restore OEM defaults on clean shutdown if hardware was ever modified */
     hal_restore_defaults(&hal, false);
+    engine_report_session(&last_dec, NULL);
     snprintf(last_dec.reason, sizeof(last_dec.reason), "daemon_stopped_restored");
     telemetry_write_status(&tel, false, auto_dry_run, &cfg, &hal, &last_sens, &last_dec, SCREEN_UNKNOWN, "");
-    telemetry_log(&tel, "INFO", "ChargePilot stopped and OEM defaults restored");
+    telemetry_log(&tel, "INFO", "ChargePilot-tide stopped and OEM defaults restored");
 
+    app_policy_destroy(policy);
     close(lock_fd);
     unlink(pid_path);
     return 0;

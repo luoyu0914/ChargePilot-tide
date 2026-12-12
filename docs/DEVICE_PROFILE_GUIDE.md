@@ -6,7 +6,7 @@ ChargePilot 支持免配置自动探测（`auto:xiaomi_mca` / `auto:generic_psy`
 
 ## 第一步：运行只读硬件探测脚本
 
-从 [Releases](https://github.com/luoyi0914/ChargePilot/releases) 或仓库根目录获取 `probe_device.sh`，在 Root 终端执行：
+从 [Releases](https://github.com/luoyu0914/ChargePilot-tide/releases) 或仓库根目录获取 `probe_device.sh`，在 Root 终端执行：
 
 ```sh
 su -c "sh /sdcard/Download/probe_device.sh"

@@ -114,6 +114,9 @@ int telemetry_write_status(cp_telemetry_t *tel,
     if (!fp) return -1;
 
     char e_dev[128], e_model[128], e_be[128], e_prof[128], e_reason[256], e_fg[256];
+    char e_app[256], e_cat[128];
+    json_escape(dec->profile_pkg, e_app, sizeof(e_app));
+    json_escape(dec->profile_category, e_cat, sizeof(e_cat));
     char e_status[64], e_proto[64], e_wn[CP_MAX_PATH * 2], e_wln[CP_MAX_PATH * 2];
     char e_bpn[CP_MAX_PATH * 2], e_spn[CP_MAX_PATH * 2];
 
@@ -150,6 +153,14 @@ int telemetry_write_status(cp_telemetry_t *tel,
             "  \"battery_status\": \"%s\",\n"
             "  \"screen\": \"%s\",\n"
             "  \"fg_pkg\": \"%s\",\n"
+            "  \"profile_pkg\": \"%s\",\n"
+            "  \"profile_category\": \"%s\",\n"
+            "  \"profile_retained\": %s,\n"
+            "  \"session_active\": %s,\n"
+            "  \"session_amp_ma\": %d,\n"
+            "  \"session_wall_deci\": %d,\n"
+            "  \"session_mode\": %d,\n"
+            "  \"session_bypass\": %d,\n"
             "  \"temp_c\": %.1f,\n"
             "  \"pred_temp_c\": %.2f,\n"
             "  \"slope_c_min\": %.3f,\n"
@@ -159,11 +170,13 @@ int telemetry_write_status(cp_telemetry_t *tel,
             "  \"soc\": %d,\n"
             "  \"voltage_mv\": %d,\n"
             "  \"current_ma\": %d,\n"
+            "  \"current_valid\": %s,\n"
             "  \"raw_current\": %ld,\n"
             "  \"power_mw\": %d,\n"
             "  \"target_ma\": %d,\n"
             "  \"want_bypass\": %s,\n"
             "  \"want_charge_stop\": %s,\n"
+            "  \"manual_charge_action\": \"%s\",\n"
             "  \"applied_bypass\": %s,\n"
             "  \"applied_stop\": %s,\n"
             "  \"wired_readback\": %ld,\n"
@@ -204,7 +217,9 @@ int telemetry_write_status(cp_telemetry_t *tel,
             e_proto,
             e_status,
             screen_state_name(screen),
-            e_fg,
+            e_fg, e_app, e_cat, dec->profile_retained ? "true" : "false",
+            dec->session_active ? "true" : "false", dec->session_amp_ma, dec->session_wall_deci,
+            dec->session_mode, dec->session_bypass,
             sens->temp_deci_c / 10.0,
             dec->pred.pred_temp_c,
             dec->pred.slope_c_per_min,
@@ -214,11 +229,15 @@ int telemetry_write_status(cp_telemetry_t *tel,
             sens->soc,
             sens->voltage_mv,
             sens->charge_ma,
+            sens->current_valid ? "true" : "false",
             sens->raw_current,
             sens->power_mw,
             dec->target_ma,
             dec->want_bypass ? "true" : "false",
             dec->want_charge_stop ? "true" : "false",
+            !running || effective_dry_run || dec->want_charge_stop != hal->applied_stop ? "unavailable" :
+                dec->next_charge_action == CHARGE_START ? "start" :
+                dec->next_charge_action == CHARGE_STOP ? "stop" : "unavailable",
             hal->applied_bypass ? "true" : "false",
             hal->applied_stop ? "true" : "false",
             sens->wired_readback,
@@ -263,7 +282,7 @@ static void trim_history_file(cp_telemetry_t *tel) {
         return;
     }
 
-    char header[256] = "ts,temp_c,pred_c,wall_c,current_ma,target_ma,soc,state,src\n";
+    char header[256] = "ts,temp_c,pred_c,wall_c,current_ma,target_ma,soc,state,src,power_mw\n";
     char buf[256];
     int total = 0;
 
@@ -313,20 +332,23 @@ int telemetry_append_history(cp_telemetry_t *tel,
     if (!fp) return -1;
 
     if (need_header) {
-        fprintf(fp, "ts,temp_c,pred_c,wall_c,current_ma,target_ma,soc,state,src\n");
+        fprintf(fp, "ts,temp_c,pred_c,wall_c,current_ma,target_ma,soc,state,src,power_mw\n");
         tel->history_rows = 0;
     }
 
-    fprintf(fp, "%ld,%.1f,%.2f,%.1f,%d,%d,%d,%s,%s\n",
+    char current[16] = "", power[16] = "";
+    if (sens->current_valid) snprintf(current, sizeof(current), "%d", sens->charge_ma);
+    if (sens->current_valid && sens->voltage_mv > 0) snprintf(power, sizeof(power), "%d", sens->power_mw);
+    fprintf(fp, "%ld,%.1f,%.2f,%.1f,%s,%d,%d,%s,%s,%s\n",
             (long)time(NULL),
             sens->temp_deci_c / 10.0,
             dec->pred.pred_temp_c,
             dec->active_wall_deci_c / 10.0,
-            sens->charge_ma,
+            current,
             dec->target_ma,
             sens->soc,
             arb_state_name(dec->state),
-            charge_src_name(sens->src));
+            charge_src_name(sens->src), power);
     fclose(fp);
     chmod(tel->history_path, 0644);
 

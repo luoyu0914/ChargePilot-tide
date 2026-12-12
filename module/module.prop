@@ -1,7 +1,7 @@
 id=charge_pilot
-name=ChargePilot
-version=v1.0.1
-versionCode=101
-author=luoyi0914 & Gemini
-description=Generic multi-device wired & wireless charging manager with predictive dual-wall thermal control, constant-current mode, bypass, SOC range guard, night cap, and offline KSU WebUI.
-updateJson=https://raw.githubusercontent.com/luoyi0914/ChargePilot/main/update.json
+name=ChargePilot-tide
+version=v1.1.0-beta.8
+versionCode=112
+author=玖清雨「软件hachimia+gpt6.2系」
+description=Android Root 充电管理模块：分应用温控、SOC 电量保护、有线与无线限流，以及离线 WebUI。
+updateJson=https://raw.githubusercontent.com/luoyu0914/ChargePilot-tide/main/update.json

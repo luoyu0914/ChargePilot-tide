@@ -67,6 +67,9 @@ class MockElement {
   dispatch(ev, extra = {}) {
     for (const fn of this.listeners[ev] || []) fn({ target: this, ...extra });
   }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  focus() {}
   appendChild(c) { this.children.push(c); return c; }
   querySelector(sel) {
     if (sel === ".kv-k") return (this._kvK ||= new MockElement("div"));
@@ -98,16 +101,17 @@ byId.get("mode-btn-cc").setAttribute("data-mode", "cc");
 
 const mockFs = {
   "/data/adb/modules/charge_pilot/config.conf":
-    "DRY_RUN=0\nCHARGE_MODE=thermal\nWALL_IDLE=430\nWALL_SCREEN_ON=400\nBAND=3\nCC_BYPASS_THERMAL_WALL=0\nBYPASS_LOW_SOC_GUARD=1\nBYPASS_MIN_SOC=20\n",
+    "DRY_RUN=0\nCHARGE_MODE=thermal\nWALL_IDLE=430\nWALL_SCREEN_ON=400\nBAND=3\nCC_BYPASS_THERMAL_WALL=0\nBYPASS_LOW_SOC_GUARD=1\nBYPASS_MIN_SOC=20\nBYPASS_AUTO_GAME=0\nFUTURE_KEY=keep=me\n",
   "/data/adb/modules/charge_pilot/games.list": "com.miHoYo.Yuanshen\n",
   "/data/adb/modules/charge_pilot/runtime/status.json": JSON.stringify({
-    version: "1.0.1",
+    version: "1.0.4",
     ts: Math.floor(Date.now() / 1000),
     pid: 1234,
     running: true,
     effective_dry_run: false,
     auto_dry_run: false,
     state: "thermal",
+    manual_charge_action: "stop",
     reason: "thermal_hold_12000mA",
     source: "wired",
     protocol: "PD_PPS",
@@ -150,9 +154,11 @@ const mockFs = {
 };
 
 const executedCmds = [];
+let configReadFailure = false;
 const mockExec = (cmd) => {
   executedCmds.push(cmd);
   const catM = cmd.match(/^cat '([^']+)'/);
+  if (catM && configReadFailure && catM[1].endsWith("/config.conf")) return {errno: 1, stdout: "DRY_RUN=0\n", stderr: "read failed"};
   if (catM) return { errno: 0, stdout: mockFs[catM[1]] || "", stderr: "" };
   const tailM = cmd.match(/^tail -n \d+ '([^']+)'/);
   if (tailM) return { errno: 0, stdout: mockFs[tailM[1]] || "", stderr: "" };
@@ -180,7 +186,9 @@ const sandbox = {
       if (sel === ".tab-btn") return tabBtns;
       if (sel === ".tab-panel") return tabPanels;
       if (sel === ".chip[data-cc]") return ccChips;
-      if (sel === 'input[type="range"]') return [];
+      if (sel === 'input[type="range"]') {
+        return Array.from(html.matchAll(/<input type="range" id="([^"]+)"/g), m => byId.get(m[1]));
+      }
       return [];
     },
     addEventListener: () => {}
@@ -206,26 +214,79 @@ await new Promise((r) => setTimeout(r, 20));
 // Verify Home tab rendering & SVG chart
 assert.equal(byId.get("m-temp").textContent, "35.2 °C");
 assert.equal(byId.get("m-curr").textContent, "6500 mA");
-assert.ok(byId.get("trend-svg").innerHTML.includes("<polyline"), "SVG trend chart should render polylines");
+assert.ok(byId.get("trend-svg").innerHTML.includes("<path"), "SVG trend chart should render paths");
 assert.equal(byId.get("cfg-band").value, "3", "BAND=3 (±0.3C) should populate cleanly");
+
+// Old configs preserve the existing game switch and acquire compatible defaults.
+const confPath = "/data/adb/modules/charge_pilot/config.conf";
+const sceneDefaults = {
+  BYPASS_AUTO_GAME: "0", GAME_POLICY: "bypass", GAME_MAX_MA: "2000",
+  BYPASS_TEMP_ENABLE: "0", BYPASS_TEMP_ON: "420", BYPASS_TEMP_OFF: "390"
+};
+function assertSaved(entries) {
+  const lines = mockFs[confPath].split("\n");
+  for (const [key, value] of Object.entries(entries)) assert.ok(lines.includes(`${key}=${value}`), key);
+}
+assert.equal(byId.get("cfg-bypass-auto").checked, false);
+assert.equal(byId.get("cfg-bypass-temp-enable").checked, false);
+assert.equal(byId.get("cfg-game-policy").value, "bypass");
+assert.equal(byId.get("lbl-game-max-ma").textContent, "2000 mA");
+assert.equal(byId.get("lbl-bypass-temp-on").textContent, "42.0 °C");
+assert.equal(byId.get("lbl-bypass-temp-off").textContent, "39.0 °C");
+
+// One home button sends explicit actions and waits for daemon feedback.
+const chargeButton = byId.get("btn-manual-charge");
+const runtime = "/data/adb/modules/charge_pilot/runtime/";
+assert.equal(chargeButton.textContent, "停止充电");
+chargeButton.dispatch("click");
+await new Promise((r) => setTimeout(r, 10));
+assert.equal(mockFs[runtime + "charge.request"], "stop\n");
+assert.equal(chargeButton.disabled, true);
+const paused = JSON.parse(mockFs[runtime + "status.json"]);
+paused.manual_charge_action = "start";
+paused.state = "manual_stop";
+mockFs[runtime + "status.json"] = JSON.stringify(paused);
+await sandbox.__CP_UI__.pollTelemetry();
+assert.equal(chargeButton.textContent, "开始充电");
+chargeButton.dispatch("click");
+await new Promise((r) => setTimeout(r, 10));
+assert.equal(mockFs[runtime + "charge.request"], "start\n");
 
 // Verify Thermal save with CC_BYPASS_THERMAL_WALL=1 and custom wireless wall
 byId.get("cfg-cc-bypass-wall").checked = true;
 byId.get("cfg-wall-wls-en").checked = true;
 byId.get("cfg-wall-wls").value = "415";
-byId.get("btn-save-thermal").dispatch("click");
+byId.get("btn-save-scenes").dispatch("click");
 await new Promise((r) => setTimeout(r, 20));
 assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("CC_BYPASS_THERMAL_WALL=1"));
 assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("WALL_WIRELESS=415"));
 
-// Verify serialized concurrent config writes (rapid double toggle)
+// Strategy changes are drafts until the single global save.
 byId.get("quick-dry-run").checked = true;
 byId.get("quick-dry-run").dispatch("change");
 byId.get("quick-bypass-manual").checked = true;
 byId.get("quick-bypass-manual").dispatch("change");
+byId.get("mode-btn-cc").dispatch("click");
+byId.get("exact-max-wired").value = "12.345";
+byId.get("exact-max-wired").dispatch("input");
+assertSaved({DRY_RUN: "0", BYPASS_MANUAL: "0", CHARGE_MODE: "thermal"});
+byId.get("btn-save-scenes").dispatch("click");
 await new Promise((r) => setTimeout(r, 20));
 assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("DRY_RUN=1"));
 assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("BYPASS_MANUAL=1"));
+
+assertSaved({ ...sceneDefaults, FUTURE_KEY: "keep=me", MAX_MA_WIRED: "12345", CHARGE_MODE: "cc" });
+
+// Configure both scenes without changing thermal/night limits.
+byId.get("cfg-bypass-temp-enable").checked = true;
+byId.get("cfg-bypass-temp-on").value = "432";
+byId.get("cfg-bypass-temp-off").value = "398";
+byId.get("cfg-bypass-temp-on").dispatch("input");
+assert.equal(byId.get("lbl-bypass-temp-on").textContent, "43.2 °C");
+assert.equal(byId.get("lbl-bypass-temp-off").textContent, "39.8 °C");
+byId.get("cfg-bypass-auto").checked = true;
+byId.get("cfg-game-policy").value = "current";
+byId.get("cfg-game-max-ma").value = "3000";
 
 // Verify Scenes save with BYPASS_LOW_SOC_GUARD=0
 byId.get("cfg-bypass-guard").checked = false;
@@ -233,11 +294,96 @@ byId.get("btn-save-scenes").dispatch("click");
 await new Promise((r) => setTimeout(r, 10));
 assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("BYPASS_LOW_SOC_GUARD=0"));
 
-// Verify adding a game package
-byId.get("new-game-pkg").value = "com.kurogame.mingchao";
-byId.get("btn-add-game").dispatch("click");
-await new Promise((r) => setTimeout(r, 10));
-assert.ok(mockFs["/data/adb/modules/charge_pilot/games.list"].includes("com.kurogame.mingchao"));
+const customScenes = {
+  BYPASS_TEMP_ENABLE: "1", BYPASS_TEMP_ON: "432", BYPASS_TEMP_OFF: "398",
+  BYPASS_AUTO_GAME: "1", GAME_POLICY: "current", GAME_MAX_MA: "3000"
+};
+assertSaved({ ...customScenes, NIGHT_MAX_MA: "2000", MAX_MA_WIRED: "12345", FUTURE_KEY: "keep=me" });
+await sandbox.__CP_UI__.loadInitialConfig();
+assert.equal(byId.get("cfg-bypass-temp-enable").checked, true);
+assert.equal(byId.get("cfg-game-policy").value, "current");
+assert.equal(byId.get("lbl-game-max-ma").textContent, "3000 mA");
+byId.get("quick-dry-run").checked = false;
+byId.get("btn-save-scenes").dispatch("click");
+await new Promise(setImmediate);
+assertSaved({ ...customScenes, DRY_RUN: "0", FUTURE_KEY: "keep=me" });
+
+// Reject equal or inverted thresholds on either tab without touching the saved config.
+const validConf = mockFs[confPath];
+for (const [, id, value] of [
+  ["scenes", "cfg-bypass-temp-off", "432"], ["scenes", "cfg-bypass-temp-on", "395"],
+  ["scenes", "cfg-bypass-temp-on", "470"], ["thermal", "cfg-hard-cutoff", "430"]
+]) {
+  byId.get(id).value = value;
+  byId.get("btn-save-scenes").dispatch("click");
+  await new Promise(setImmediate);
+  assert.equal(mockFs[confPath], validConf);
+  assert.match(byId.get("toast").textContent, /温度/);
+  await sandbox.__CP_UI__.loadInitialConfig();
+}
+
+// Disabled bypass must never prevent lowering the independent hard cutoff.
+byId.get("cfg-bypass-temp-enable").checked = false;
+byId.get("btn-save-scenes").dispatch("click");
+await new Promise(setImmediate);
+byId.get("cfg-hard-cutoff").value = "420";
+byId.get("btn-save-scenes").dispatch("click");
+await new Promise(setImmediate);
+assertSaved({ HARD_CUTOFF_TEMP: "420", BYPASS_TEMP_ENABLE: "0" });
+byId.get("cfg-bypass-temp-enable").checked = true;
+byId.get("btn-save-scenes").dispatch("click");
+await new Promise(setImmediate);
+assertSaved({ HARD_CUTOFF_TEMP: "420", BYPASS_TEMP_ENABLE: "0" });
+
+// State badges and targets come from telemetry, not the higher configured cap.
+for (const [state, text, target] of [["bypass_retry", "旁路未生效，等待重试", 1200], ["temp_bypass", "温控旁路中", -1], ["game_cap", "游戏限流中", 1500]]) {
+  mockFs[runtime + "status.json"] = JSON.stringify({ ...paused, state, target_ma: target,
+    hal: { ...paused.hal, true_bypass: true, pseudo_bypass: false } });
+  await sandbox.__CP_UI__.pollTelemetry();
+  assert.equal(byId.get("hdr-state-pill").textContent, text);
+  assert.equal(byId.get("m-target").textContent, target < 0 ? "—" : `${target} mA`);
+}
+
+assert.equal(byId.has("btn-add-game"), false);
+assert.ok(byId.has("session-form"));
+mockFs[runtime + "status.json"] = JSON.stringify({ ...paused, current_valid: false,
+  effective_dry_run: true, ts: Math.floor(Date.now()/1000) });
+await sandbox.__CP_UI__.pollTelemetry();
+assert.equal(byId.get("overview-state").textContent, "仅观察 · 未控制充电");
+assert.equal(byId.get("session-open").disabled, true);
+assert.equal(byId.get("m-curr").textContent, "—");
+byId.get("session-clear").dispatch("click");
+assert.equal(mockFs[runtime + "session.request"], undefined);
+mockFs[runtime + "status.json"] = JSON.stringify({ ...paused, ts: Math.floor(Date.now()/1000) });
+await sandbox.__CP_UI__.pollTelemetry();
+byId.get("session-open").dispatch("click");
+assert.equal(byId.get("session-sheet").open, true);
+byId.get("session-add").value = "amp";
+byId.get("session-add").dispatch("change");
+byId.get("session-amp").value = "3.25";
+byId.get("session-form").dispatch("submit", {preventDefault() {}});
+await new Promise(setImmediate);
+assert.equal(mockFs[runtime + "session.request"], "amp_ma=3250\n");
+byId.get("session-clear").dispatch("click");
+await new Promise(setImmediate);
+assert.equal(mockFs[runtime + "session.request"], "clear\n");
+
+// Exact global edits cannot disappear on tab navigation without an explicit choice.
+tabBtns[1].dispatch("click");
+byId.get("exact-wall-idle").value = "43.7";
+byId.get("exact-wall-idle").dispatch("input");
+tabBtns[2].dispatch("click");
+assert.equal(byId.get("global-leave").open, true);
+byId.get("global-leave-cancel").dispatch("click");
+await new Promise(setImmediate);
+assert.equal(byId.get("tab-thermal").classList.contains("active"), true);
+tabBtns[2].dispatch("click");
+byId.get("global-leave-discard").dispatch("click");
+await new Promise(setImmediate);
+assert.equal(byId.get("tab-scenes").classList.contains("active"), true);
+assert.equal(byId.get("exact-wall-idle").value, "43");
+assert.equal(sandbox.__CP_UI__.parseHistoryCsv("1,35,36,40,4000,5000,56,thermal,wired,16500")[0].power, 16.5);
+assert.equal(sandbox.__CP_UI__.parseHistoryCsv("1,35,36,40,4000,5000,56,thermal,wired")[0].power, null);
 
 // Verify Diag tab switch, log viewer, reprobe, and snapshot export
 tabBtns[3].dispatch("click");
@@ -260,9 +406,58 @@ await sandbox.__CP_UI__.pollTelemetry();
 assert.ok(byId.get("hdr-state-pill").textContent.includes("心跳超时"), "stale status.json should trigger heartbeat warning");
 assert.ok(byId.get("hdr-state-pill").className.includes("danger"), "stale heartbeat pill should use danger style");
 
+// A fresh daemon heartbeat must not turn the retained last sample into live measurements.
+mockFs[runtime + "status.json"] = JSON.stringify({ ...paused, state: "sensor_missing", current_valid: true,
+  ts: Math.floor(Date.now()/1000), wired_readback: 12000000 });
+await sandbox.__CP_UI__.pollTelemetry();
+for (const id of ["m-temp", "m-pred", "m-curr", "m-power", "m-soc", "m-scene", "m-target", "m-wall"]) {
+  assert.equal(byId.get(id).textContent, "—", id);
+}
+assert.equal(byId.get("btn-manual-charge").disabled, true);
+assert.equal(byId.get("session-open").disabled, true);
+assert.equal(byId.get("diag-values").children.at(-1).textContent, "电池采样不可用：—");
+mockFs[runtime + "status.json"] = JSON.stringify({ ...paused, ts: Math.floor(Date.now()/1000) });
+await sandbox.__CP_UI__.pollTelemetry();
+assert.equal(byId.get("m-curr").textContent, paused.current_ma + " mA");
+
+// Reject failed/partial and empty reads, even if the bridge later allows writes.
+const prior = mockFs[confPath].replace(/DRY_RUN=\d/, "DRY_RUN=1");
+mockFs[confPath] = prior;
+configReadFailure = true;
+assert.equal(await sandbox.__CP_UI__.loadInitialConfig(), false);
+const locked = ["btn-save-scenes", "btn-save-override", "btn-auto-nodes"];
+for (const id of locked) assert.equal(byId.get(id).disabled, true, id);
+assert.equal(byId.get("config-warning").classList.contains("hidden"), false);
+byId.get("quick-dry-run").checked = false;
+const writesBefore = executedCmds.filter(cmd => cmd.includes("base64 -d")).length;
+for (const id of locked) byId.get(id).dispatch("click");
+await new Promise(setImmediate);
+assert.equal(executedCmds.filter(cmd => cmd.includes("base64 -d")).length, writesBefore);
+assert.equal(mockFs[confPath], prior);
+configReadFailure = false;
+mockFs[confPath] = "# empty configuration\n";
+assert.equal(await sandbox.__CP_UI__.loadInitialConfig(), false);
+mockFs[confPath] = prior;
+byId.get("config-retry").dispatch("click");
+await new Promise(setImmediate);
+for (const id of locked) assert.equal(byId.get(id).disabled, false, id);
+assert.equal(byId.get("config-warning").classList.contains("hidden"), true);
+assert.equal(byId.get("quick-dry-run").checked, true);
+
+// Off-dashboard polls only need status; hidden pages do not issue bridge commands.
+let countBefore = executedCmds.length;
+await sandbox.__CP_UI__.pollTelemetry();
+assert.equal(executedCmds.length - countBefore, 1);
+assert.match(executedCmds.at(-1), /status.json/);
+sandbox.document.hidden = true;
+countBefore = executedCmds.length;
+await sandbox.__CP_UI__.pollTelemetry();
+assert.equal(executedCmds.length, countBefore);
+sandbox.document.hidden = false;
 // Verify empty history still renders placeholder text in SVG chart
 mockFs["/data/adb/modules/charge_pilot/runtime/history.csv"] = "";
+tabBtns[0].dispatch("click");
 await sandbox.__CP_UI__.pollTelemetry();
-assert.ok(byId.get("trend-svg").innerHTML.includes("插电采样 2 点以上"), "empty history should render placeholder text");
+assert.ok(byId.get("trend-svg").innerHTML.includes("采样 2 点以上"), "empty history should render placeholder text");
 
-console.log("PASS: WebUI static checks, zero-CDN audit, stale heartbeat & 4-tab mock ksu.exec verification!");
+console.log("PASS: WebUI static checks, zero-CDN audit, stale heartbeat & three-page mock ksu.exec verification!");

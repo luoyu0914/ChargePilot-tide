@@ -1,15 +1,15 @@
-VERSION ?= 1.0.1
-ZIP_OUT := charge_pilot_v$(VERSION).zip
+VERSION ?= 1.1.0-beta.8
+ZIP_OUT := ChargePilot-tide_v$(VERSION).zip
 
-CORE_SRCS := src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/scene.c src/telemetry.c
+CORE_SRCS := src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/scene.c src/telemetry.c src/app_policy.c src/app_activity.c
 ALL_SRCS := $(CORE_SRCS) src/main.c
-HEADERS := src/common.h src/exec_util.h src/config.h src/predictor.h src/engine.h src/hal.h src/scene.h src/telemetry.h
+HEADERS := src/common.h src/exec_util.h src/config.h src/predictor.h src/engine.h src/hal.h src/scene.h src/telemetry.h src/app_policy.h src/app_activity.h
 
 WARN_FLAGS := -Wall -Wextra -Werror
 FIXTURE_CSV := tests/fixtures/warsaw_oem_replay.csv
 
 # Auto-detect local Android hachimia glibc sandbox toolchain vs standard Linux cross-compiler
-HACHIMIA_CC := /data/user/0/ha.chi.mia/files/loader-bin/aarch64-linux-android-clang
+HACHIMIA_CC := $(firstword $(wildcard /data/user/0/ha.chi.mia/files/loader-bin/aarch64-linux-android-clang /data/user/0/ha.chi.mia/files/usr/bin/clang))
 HACHIMIA_GLIB := /data/user/0/ha.chi.mia/files/usr/glibc/lib
 HACHIMIA_GINC := /data/user/0/ha.chi.mia/files/usr/glibc/include
 HACHIMIA_RT := /data/user/0/ha.chi.mia/files/usr/lib/clang/21/lib/linux/libclang_rt.builtins-aarch64-android.a
@@ -28,16 +28,16 @@ ifdef USE_HACHIMIA_TOOLCHAIN
     --target=aarch64-linux-gnu --sysroot=/data/user/0/ha.chi.mia/files/usr/glibc \
     -isystem $(HACHIMIA_GINC) -O2 $(WARN_FLAGS) -DCP_STATIC_GLIBC \
     -fno-PIC -fno-PIE -fno-unwind-tables -fno-asynchronous-unwind-tables -static -nostdlib \
-    $(HACHIMIA_GLIB)/crt1.o $(HACHIMIA_GLIB)/crti.o $(ALL_SRCS) \
+    $(HACHIMIA_GLIB)/crt1.o $(HACHIMIA_GLIB)/crti.o $(LINK_SRCS) src/static_stubs.c \
     -Wl,--start-group $(HACHIMIA_GLIB)/libc.a $(HACHIMIA_GLIB)/libm-2.44-0.a $(HACHIMIA_GLIB)/libmvec.a $(HACHIMIA_RT) -Wl,--end-group \
-    $(HACHIMIA_GLIB)/crtn.o -o module/bin/charged
+    $(HACHIMIA_GLIB)/crtn.o -o $@
 else
   CROSS_CC ?= aarch64-linux-gnu-gcc
   HOST_CC ?= gcc
   STRIP ?= aarch64-linux-gnu-strip
   BUILD_EXEC_DIR ?= build/test-bin
   WARN_FLAGS := -Wall -Wextra -Werror -Wno-format-truncation
-  STATIC_BUILD_CMD = $(CROSS_CC) -O2 $(WARN_FLAGS) -static $(ALL_SRCS) -lm -o module/bin/charged
+  STATIC_BUILD_CMD = $(CROSS_CC) -O2 $(WARN_FLAGS) -static $(LINK_SRCS) -lm -o $@
 endif
 
 HOST_CFLAGS := -O2 $(WARN_FLAGS)
@@ -46,17 +46,21 @@ HOST_CFLAGS := -O2 $(WARN_FLAGS)
 
 all: daemon
 
-daemon: module/bin/charged
+daemon: module/bin/charged module/bin/app-sync-parser
 
-module/bin/charged: $(ALL_SRCS) $(HEADERS)
+module/bin/charged: LINK_SRCS := $(ALL_SRCS)
+module/bin/charged: $(ALL_SRCS) $(HEADERS) src/static_stubs.c
+module/bin/app-sync-parser: LINK_SRCS := module/app-sync-parser.c
+module/bin/app-sync-parser: module/app-sync-parser.c src/static_stubs.c
+module/bin/charged module/bin/app-sync-parser:
 	@mkdir -p module/bin
 	$(STATIC_BUILD_CMD)
-	@$(STRIP) --strip-all module/bin/charged 2>/dev/null || true
-	@file module/bin/charged
+	@$(STRIP) --strip-all $@ 2>/dev/null || true
+	@file $@
 
 lint:
 	@for f in module/customize.sh module/service.sh module/uninstall.sh module/action.sh \
-	  module/META-INF/com/google/android/update-binary probe_device.sh tests/mock_loop_test.sh; do \
+	  module/META-INF/com/google/android/update-binary module/charge-control.sh module/app-sync.sh module/app-catalog.sh tests/test_app_sync.sh probe_device.sh tests/mock_loop_test.sh; do \
 	  sh -n "$$f" || exit 1; \
 	done
 	@echo "PASS: all shell scripts passed sh -n"
@@ -70,15 +74,22 @@ test: lint
 	TMPDIR="$(BUILD_EXEC_DIR)" "$(BUILD_EXEC_DIR)/test_engine"
 	TMPDIR="$(BUILD_EXEC_DIR)" sh tests/mock_loop_test.sh "$(BUILD_EXEC_DIR)/charged_host"
 	node tests/test_webui.mjs
+	node tests/test_app_ui.mjs
+	TMPDIR="$(abspath $(BUILD_EXEC_DIR))" sh tests/test_catalog.sh
+	TMPDIR="$(abspath $(BUILD_EXEC_DIR))" CC="$(HOST_CC)" sh tests/test_app_sync.sh
+	$(HOST_CC) $(HOST_CFLAGS) src/app_policy.c src/config.c tests/test_app_policy.c -lm -o "$(BUILD_EXEC_DIR)/test_app_policy"
+	TMPDIR="$(BUILD_EXEC_DIR)" "$(BUILD_EXEC_DIR)/test_app_policy"
+	$(HOST_CC) $(HOST_CFLAGS) src/app_activity.c src/exec_util.c tests/test_app_activity.c -lm -o "$(BUILD_EXEC_DIR)/test_app_activity"
+	TMPDIR="$(BUILD_EXEC_DIR)" "$(BUILD_EXEC_DIR)/test_app_activity"
 
-package: daemon
+package: daemon module/bin/app-labels.jar
 	@rm -f "$(ZIP_OUT)"
 	@chmod 755 module/bin/charged module/service.sh module/uninstall.sh module/action.sh probe_device.sh 2>/dev/null || true
 	cd module && zip -r "../$(ZIP_OUT)" \
 		META-INF module.prop customize.sh service.sh uninstall.sh action.sh \
-		config.conf games.list bin/charged profiles webroot \
+		config.conf games.list bin/charged bin/app-sync-parser bin/app-labels.jar app-catalog.sh app-sync.sh profiles webroot charge-control.sh \
 		-x "runtime/*" "*.tmp" "*.DS_Store"
 	@ls -lh "$(ZIP_OUT)"
 
 clean:
-	rm -rf module/bin/charged "$(BUILD_EXEC_DIR)" build "$(ZIP_OUT)" SHA256SUMS.txt
+	rm -rf module/bin/charged module/bin/app-sync-parser "$(BUILD_EXEC_DIR)" build "$(ZIP_OUT)" SHA256SUMS.txt

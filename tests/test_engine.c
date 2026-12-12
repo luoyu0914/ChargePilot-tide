@@ -187,6 +187,69 @@ static void test_arbitration_priorities(void) {
     printf("PASS: layered arbitration priorities & toggles\n");
 }
 
+static void test_manual_charge(void) {
+    cp_config_t cfg;
+    config_init_defaults(&cfg);
+    cfg.dry_run = 0;
+    cfg.soc_limit_enable = 1;
+    cfg.soc_max = 80;
+    cfg.soc_min = 70;
+    cfg.soc_min_hold_sec = 60;
+    cp_engine_t eng;
+    engine_init(&eng);
+    engine_input_t in = { .src = CHG_SRC_WIRED, .soc = 75, .temp_deci_c = 340,
+                          .hal_caps = HAL_CAP_CHARGE_DISABLE, .charge_request = CHARGE_STOP };
+    engine_decision_t d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_MANUAL_STOP && d.want_charge_stop && d.next_charge_action == CHARGE_START);
+    in.charge_request = CHARGE_NO_ACTION;
+    assert(engine_step(&eng, &cfg, &in).want_charge_stop);
+    in.soc = 70;
+    assert(!engine_step(&eng, &cfg, &in).want_charge_stop);
+    in.charge_request = CHARGE_STOP;
+    assert(engine_step(&eng, &cfg, &in).want_charge_stop); /* pause after automatic resume */
+    in.charge_request = CHARGE_NO_ACTION;
+    assert(engine_step(&eng, &cfg, &in).want_charge_stop);
+    in.soc = 80;
+    d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_SOC_LIMIT_STOP && d.next_charge_action == CHARGE_START);
+    in.charge_request = CHARGE_START;
+    assert(!engine_step(&eng, &cfg, &in).want_charge_stop); /* resume after automatic pause */
+    in.charge_request = CHARGE_NO_ACTION;
+    assert(!engine_step(&eng, &cfg, &in).want_charge_stop);
+    in.soc = 79;
+    assert(!engine_step(&eng, &cfg, &in).want_charge_stop);
+    in.soc = 80;
+    assert(engine_step(&eng, &cfg, &in).want_charge_stop);
+    in.soc = 76;
+    in.charge_request = CHARGE_NO_ACTION;
+    assert(engine_step(&eng, &cfg, &in).next_charge_action == CHARGE_START);
+    in.charge_request = CHARGE_START;
+    in.temp_deci_c = cfg.hard_cutoff_deci;
+    assert(engine_step(&eng, &cfg, &in).state == ARB_HARD_CUTOFF);
+    in.temp_deci_c = 340;
+    assert(!engine_step(&eng, &cfg, &in).want_charge_stop); /* explicit resume in band */
+    in.charge_request = CHARGE_NO_ACTION;
+    in.soc = 80;
+    assert(engine_step(&eng, &cfg, &in).want_charge_stop);
+    cfg.soc_limit_enable = 0;
+    in.charge_request = CHARGE_STOP;
+    assert(engine_step(&eng, &cfg, &in).want_charge_stop);
+    in.src = CHG_SRC_NONE;
+    assert(engine_step(&eng, &cfg, &in).state == ARB_UNPLUGGED);
+    in.src = CHG_SRC_WIRED;
+    in.charge_request = CHARGE_NO_ACTION;
+    assert(!engine_step(&eng, &cfg, &in).want_charge_stop);
+    in.hal_caps = HAL_CAP_WIRED_CURR;
+    in.charge_request = CHARGE_STOP;
+    d = engine_step(&eng, &cfg, &in);
+    assert(!d.want_charge_stop && d.next_charge_action == CHARGE_NO_ACTION);
+    in.hal_caps = HAL_CAP_INPUT_SUSPEND;
+    cfg.dry_run = 1;
+    d = engine_step(&eng, &cfg, &in);
+    assert(!d.want_charge_stop && d.next_charge_action == CHARGE_NO_ACTION);
+    printf("PASS: manual charging & automatic SOC boundaries\n");
+}
+
 static void test_cc_and_thermal_wall_toggle(void) {
     cp_config_t cfg;
     config_init_defaults(&cfg);
@@ -237,6 +300,135 @@ static void test_cc_and_thermal_wall_toggle(void) {
     printf("PASS: CC mode & CC_BYPASS_THERMAL_WALL toggle\n");
 }
 
+static void test_temp_bypass_transitions(void) {
+    cp_config_t cfg;
+    config_init_defaults(&cfg);
+    cfg.bypass_temp_enable = 1;
+    cp_engine_t eng;
+    engine_init(&eng);
+    engine_input_t in = { .src = CHG_SRC_WIRED, .soc = 50, .temp_deci_c = 419,
+                          .hal_caps = HAL_CAP_TRUE_BYPASS | HAL_CAP_CHARGE_DISABLE };
+    assert(!engine_step(&eng, &cfg, &in).want_bypass);
+    in.temp_deci_c = 420;
+    engine_decision_t d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_TEMP_BYPASS && d.want_bypass && !d.want_charge_stop);
+    assert(strcmp(arb_state_name(d.state), "temp_bypass") == 0);
+    in.temp_deci_c = 391;
+    in.soc = 19;
+    d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_BYPASS_DEFERRED_LOW_SOC && !d.want_bypass);
+    in.soc = 21;
+    assert(!engine_step(&eng, &cfg, &in).want_bypass);
+    in.soc = 22;
+    assert(engine_step(&eng, &cfg, &in).state == ARB_TEMP_BYPASS);
+    in.temp_deci_c = 390;
+    assert(!engine_step(&eng, &cfg, &in).want_bypass);
+
+    in.temp_deci_c = 420;
+    in.charge_request = CHARGE_STOP;
+    assert(engine_step(&eng, &cfg, &in).state == ARB_MANUAL_STOP);
+    in.temp_deci_c = cfg.hard_cutoff_deci;
+    in.charge_request = CHARGE_START;
+    d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_HARD_CUTOFF && d.want_charge_stop && !d.want_bypass);
+    in.temp_deci_c = 391;
+    assert(engine_step(&eng, &cfg, &in).state == ARB_TEMP_BYPASS);
+    in.charge_request = CHARGE_NO_ACTION;
+    cfg.soc_limit_enable = 1;
+    cfg.soc_prefer_bypass = 0;
+    in.soc = cfg.soc_max;
+    assert(engine_step(&eng, &cfg, &in).state == ARB_SOC_LIMIT_STOP);
+    in.temp_deci_c = 390; /* cool down while SOC owns the decision */
+    assert(engine_step(&eng, &cfg, &in).want_charge_stop);
+    cfg.soc_limit_enable = 0;
+    in.temp_deci_c = 400;
+    assert(!engine_step(&eng, &cfg, &in).want_bypass);
+
+    in.temp_deci_c = 430;
+    assert(engine_step(&eng, &cfg, &in).want_bypass);
+    in.hal_caps = HAL_CAP_PSEUDO_BYPASS | HAL_CAP_INPUT_SUSPEND;
+    assert(!engine_step(&eng, &cfg, &in).want_bypass);
+    in.hal_caps = HAL_CAP_TRUE_BYPASS;
+    in.temp_deci_c = 400;
+    assert(!engine_step(&eng, &cfg, &in).want_bypass);
+    in.temp_deci_c = 430;
+    in.src = CHG_SRC_WIRELESS;
+    assert(!engine_step(&eng, &cfg, &in).want_bypass);
+    in.src = CHG_SRC_WIRED;
+    assert(engine_step(&eng, &cfg, &in).want_bypass);
+    in.src = CHG_SRC_NONE;
+    assert(engine_step(&eng, &cfg, &in).state == ARB_UNPLUGGED);
+    in.src = CHG_SRC_WIRED;
+    in.temp_deci_c = 400;
+    assert(!engine_step(&eng, &cfg, &in).want_bypass);
+    printf("PASS: temperature bypass eligibility, hysteresis and priority\n");
+}
+
+static void test_game_current_transitions(void) {
+    cp_config_t cfg;
+    config_init_defaults(&cfg);
+    strcpy(cfg.games[0], "com.test.game");
+    cfg.games_count = 1;
+    cfg.game_policy = GAME_POLICY_CURRENT;
+    cfg.bypass_temp_enable = 1;
+    cfg.charge_mode = MODE_CC;
+    cfg.cc_bypass_thermal_wall = 1;
+    cp_engine_t eng;
+    engine_init(&eng);
+    engine_input_t in = { .src = CHG_SRC_WIRED, .soc = 50, .temp_deci_c = 350,
+                          .fg_pkg = cfg.games[0], .hal_caps = HAL_CAP_WIRED_CURR };
+    engine_decision_t d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_GAME_CAP && d.target_ma == 2000 && !d.want_bypass && !d.want_charge_stop);
+    assert(strcmp(arb_state_name(d.state), "game_cap") == 0);
+    cfg.night_enable = 1; /* midnight */
+    cfg.night_max_ma = 1500;
+    d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_NIGHT_CAP && d.target_ma == 1500);
+    cfg.night_max_ma = 3000;
+    assert(engine_step(&eng, &cfg, &in).target_ma == 2000);
+    cfg.night_enable = 0;
+    cfg.cc_ma = 1400;
+    d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_CC && d.target_ma == 1400);
+    cfg.cc_ma = 6000;
+    in.fg_pkg = NULL;
+    assert(engine_step(&eng, &cfg, &in).target_ma == 6000);
+    in.fg_pkg = cfg.games[0];
+    cfg.bypass_auto_game = 0;
+    assert(engine_step(&eng, &cfg, &in).target_ma == 6000);
+    cfg.bypass_auto_game = 1;
+    in.hal_caps = HAL_CAP_TRUE_BYPASS | HAL_CAP_WIRELESS_CURR;
+    d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_CC && !d.want_bypass);
+    in.hal_caps |= HAL_CAP_WIRED_CURR;
+    in.src = CHG_SRC_WIRELESS;
+    assert(engine_step(&eng, &cfg, &in).state == ARB_CC);
+    in.src = CHG_SRC_WIRED;
+    in.temp_deci_c = 420;
+    assert(engine_step(&eng, &cfg, &in).state == ARB_TEMP_BYPASS);
+    in.temp_deci_c = 390;
+    assert(engine_step(&eng, &cfg, &in).state == ARB_GAME_CAP);
+    cfg.bypass_temp_enable = 0;
+    in.temp_deci_c = 455; /* Even direct CC must respect thermal throttling during game cap. */
+    for (int i = 1; i <= 15; i++) {
+        in.now_s = 8.0 * i;
+        d = engine_step(&eng, &cfg, &in);
+        assert(d.target_ma <= cfg.game_max_ma && !d.want_bypass);
+    }
+    assert(d.state == ARB_CC_THERMAL_CLAMP && d.target_ma < cfg.game_max_ma);
+    in.app_resolved = in.app_managed = in.app_game_trigger = true;
+    assert(engine_step(&eng, &cfg, &in).target_ma < cfg.game_max_ma);
+    in.app_explicit_cc_skip = true;
+    assert(engine_step(&eng, &cfg, &in).target_ma == cfg.game_max_ma);
+    in.app_explicit_cc_skip = in.app_resolved = in.app_managed = in.app_game_trigger = false;
+    in.temp_deci_c = cfg.hard_cutoff_deci;
+    assert(engine_step(&eng, &cfg, &in).state == ARB_HARD_CUTOFF);
+    in.temp_deci_c = 350;
+    cfg.game_policy = GAME_POLICY_BYPASS;
+    assert(engine_step(&eng, &cfg, &in).state == ARB_BYPASS_ACTIVE);
+    printf("PASS: game current cap composition, capability and exit\n");
+}
+
 static void test_config_hot_reload_and_hal_boundaries(void) {
     const char *base_tmp = getenv("TMPDIR");
     if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
@@ -261,6 +453,26 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     assert(cfg.band_deci == 3);
     assert(config_is_game_pkg(&cfg, "com.example.game1"));
 
+    assert(cfg.game_policy == GAME_POLICY_BYPASS && cfg.game_max_ma == 2000);
+    assert(!cfg.bypass_temp_enable && cfg.bypass_temp_on_deci == 420 && cfg.bypass_temp_off_deci == 390);
+    write_str(conf_p, "BYPASS_TEMP_ENABLE=1\nBYPASS_TEMP_ON=415\nBYPASS_TEMP_OFF=385\n"
+                      "GAME_POLICY=current\nGAME_MAX_MA=1750\n");
+    assert(config_reload_if_changed(&cfg, conf_p, games_p, NULL) & 1);
+    assert(cfg.game_policy == GAME_POLICY_CURRENT && cfg.game_max_ma == 1750);
+    assert(cfg.bypass_temp_enable && cfg.bypass_temp_on_deci == 415 && cfg.bypass_temp_off_deci == 385);
+    const char *invalid_bands[] = {
+        "BYPASS_TEMP_ENABLE=1\nBYPASS_TEMP_OFF=420\n",
+        "BYPASS_TEMP_ENABLE=1\nBYPASS_TEMP_OFF=430\n",
+        "BYPASS_TEMP_ENABLE=1\nBYPASS_TEMP_ON=470\n",
+        "BYPASS_TEMP_ENABLE=1\nBYPASS_TEMP_OFF=-10\n",
+        "BYPASS_TEMP_ENABLE=1\nBYPASS_TEMP_ON=oops\n"
+    };
+    for (size_t i = 0; i < sizeof(invalid_bands) / sizeof(invalid_bands[0]); ++i) {
+        write_str(conf_p, invalid_bands[i]);
+        assert(config_load_file(&cfg, conf_p) == 0 && !cfg.bypass_temp_enable);
+        assert(cfg.game_policy == GAME_POLICY_BYPASS && config_is_game_pkg(&cfg, "com.example.game1"));
+    }
+
     /* Sleep 10ms and modify conf to verify mtime hot reload */
     usleep(15000);
     write_str(conf_p, "CHARGE_MODE=cc\nCC_MA=5500\nHAL_OVERRIDE_ENABLE=1\nHAL_WIRED_NODE=/sys/class/power_supply/battery/constant_charge_current\nHAL_WIRED_UNIT=uA\n");
@@ -283,7 +495,9 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     snprintf(p, sizeof(p), "%s/sys/class/power_supply/battery/temp", sys_p); write_str(p, "350");
     snprintf(p, sizeof(p), "%s/sys/class/power_supply/battery/capacity", sys_p); write_str(p, "55");
     snprintf(p, sizeof(p), "%s/sys/class/power_supply/battery/voltage_now", sys_p); write_str(p, "4100000");
-    snprintf(p, sizeof(p), "%s/sys/class/power_supply/battery/current_now", sys_p); write_str(p, "-5000000");
+    char current_p[512];
+    snprintf(current_p, sizeof(current_p), "%s/sys/class/power_supply/battery/current_now", sys_p);
+    write_str(current_p, "40000");
     snprintf(p, sizeof(p), "%s/sys/class/power_supply/battery/status", sys_p); write_str(p, "Charging");
     snprintf(p, sizeof(p), "%s/sys/class/power_supply/usb/online", sys_p); write_str(p, "1");
     snprintf(p, sizeof(p), "%s/sys/class/power_supply/wireless/online", sys_p); write_str(p, "0");
@@ -309,12 +523,36 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     assert((hal.caps & HAL_CAP_TRUE_BYPASS) == 0);
     assert((hal.caps & HAL_CAP_PSEUDO_BYPASS) == 0);
 
-    /* Sensor sign normalization: negative charging current -> positive charge_ma */
+    /* 40 mA is below the polarity learning threshold, even while Charging. */
     sensor_snapshot_t sens;
     assert(hal_read_sensors(&hal, &sens) == 0);
-    assert(sens.charge_ma == 5000);
+    assert(sens.current_valid && sens.raw_current == 40000);
     assert(sens.voltage_mv == 4100);
-    assert(sens.power_mw == 20500);
+    assert(sens.charge_ma == 40 && sens.power_mw == 164);
+    assert(hal.current_sign_hint == 0);
+
+    /* Learn the negative charging polarity from a higher-current sample. */
+    write_str(current_p, "-5000000");
+    assert(hal_read_sensors(&hal, &sens) == 0);
+    assert(sens.charge_ma == 5000 && sens.power_mw == 20500);
+    assert(hal.current_sign_hint == -1);
+
+    write_str(current_p, "-40000");
+    assert(hal_read_sensors(&hal, &sens) == 0);
+    assert(sens.current_valid && sens.raw_current == -40000);
+    assert(sens.charge_ma == 40 && sens.power_mw == 164);
+
+    write_str(current_p, "40000");
+    assert(hal_read_sensors(&hal, &sens) == 0);
+    assert(sens.charge_ma == -40 && sens.power_mw == -164);
+
+    write_str(current_p, "0");
+    assert(hal_read_sensors(&hal, &sens) == 0);
+    assert(sens.current_valid && sens.raw_current == 0);
+    assert(sens.charge_ma == 0 && sens.power_mw == 0);
+
+    write_str(current_p, "-5000000");
+    assert(hal_read_sensors(&hal, &sens) == 0);
 
     /* Apply decision, simulate OEM overwrite drift -> verify auto re-assert, then restore defaults */
     engine_decision_t dec;
@@ -374,6 +612,10 @@ static void test_scene_focus_parser_and_exec_timeout(void) {
         pkg, sizeof(pkg));
     assert(strcmp(pkg, "com.tencent.tmgp.sgame") == 0);
 
+    assert(scene_user_from_focus_line("mCurrentFocus=Window{abcd u10 com.a.b/.A}", "com.a.b") == 10);
+    assert(scene_user_from_focus_line("mFocusedApp=u0 com.a.b/.B", "com.a") == -1);
+    assert(scene_user_from_focus_line("mFocusedApp=com.a.b/.A", "com.a.b") == -1);
+
     /* Verify exec timeout kills a stalled child promptly instead of blocking forever */
     double t0 = scene_monotonic_sec();
     char out[64];
@@ -389,7 +631,10 @@ static void test_scene_focus_parser_and_exec_timeout(void) {
 int main(void) {
     test_night_cross_midnight();
     test_arbitration_priorities();
+    test_manual_charge();
     test_cc_and_thermal_wall_toggle();
+    test_temp_bypass_transitions();
+    test_game_current_transitions();
     test_config_hot_reload_and_hal_boundaries();
     test_scene_focus_parser_and_exec_timeout();
     return 0;

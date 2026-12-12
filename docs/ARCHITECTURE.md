@@ -7,6 +7,9 @@
 ```mermaid
 flowchart LR
     UI["离线 KSU WebUI<br/>(index.html / app.js)"] -->|"原子写 config.conf / games.list"| FS["模块运行目录<br/>/data/adb/modules/charge_pilot"]
+    UI -->|"start / stop"| CMD["runtime/charge.request"]
+    QS["第三方快捷磁贴 · charge-control.sh"] --> CMD
+    CMD -->|"每轮认领一次，保护优先"| D
     FS -->|"mtime+inode+size 热重载"| D["charged (静态 ARM64 C 守护)"]
     D -->|"原子写 status.json / history.csv / daemon.log"| FS
     FS -->|"ksu.exec 只读轮询"| UI

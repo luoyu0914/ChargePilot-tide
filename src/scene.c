@@ -59,6 +59,7 @@ void scene_init(cp_scene_t *sc, const char *sysfs_root) {
     if (sysfs_root && *sysfs_root) {
         snprintf(sc->sysfs_root, sizeof(sc->sysfs_root), "%s", sysfs_root);
     }
+    sc->last_fg_user = -1;
     sc->last_screen = SCREEN_UNKNOWN;
     sc->last_screen_check_s = -1000.0;
     sc->last_fg_check_s = -1000.0;
@@ -68,7 +69,7 @@ void scene_init(cp_scene_t *sc, const char *sysfs_root) {
 
 double scene_monotonic_sec(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
         return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
     }
     return (double)time(NULL);
@@ -223,8 +224,30 @@ void scene_extract_pkg_from_focus_line(const char *line, char *out, size_t out_s
     }
 }
 
+/* Bind evidence to the exact `u<decimal> pkg/component` focus token pair.
+ * Unknown dump formats must not extend a locked package lease. */
+int scene_user_from_focus_line(const char *line, const char *pkg) {
+    if (!line || !pkg || !*pkg) return -1;
+    size_t len = strlen(pkg);
+    for (const char *p = line; *p; ++p) {
+        if (*p != 'u' || (p != line && !is_focus_delim(p[-1]))) continue;
+        const char *q = p + 1;
+        int id = 0;
+        if (*q < '0' || *q > '9') continue;
+        while (*q >= '0' && *q <= '9') {
+            if (id > 100000) return -1;
+            id = id * 10 + (*q++ - '0');
+        }
+        if (*q != ' ') continue;
+        while (*q == ' ') ++q;
+        if (!strncmp(q, pkg, len) && q[len] == '/') return id;
+    }
+    return -1;
+}
+
 typedef struct {
     char pkg[CP_MAX_PKG_LEN];
+    int user;
     bool saw_current_focus;
 } fg_scan_ctx_t;
 
@@ -240,6 +263,7 @@ static int fg_focus_line_cb(const char *line, void *vctx) {
     if (is_cur) {
         ctx->saw_current_focus = true;
         if (pkg[0]) {
+            ctx->user = scene_user_from_focus_line(line, pkg);
             snprintf(ctx->pkg, sizeof(ctx->pkg), "%s", pkg);
             return 1; /* Immediate hit: stop scanning and terminate child */
         }
@@ -248,6 +272,7 @@ static int fg_focus_line_cb(const char *line, void *vctx) {
     }
 
     if (is_app && pkg[0]) {
+        ctx->user = scene_user_from_focus_line(line, pkg);
         snprintf(ctx->pkg, sizeof(ctx->pkg), "%s", pkg);
         if (ctx->saw_current_focus) return 1;
     }
@@ -258,11 +283,13 @@ const char *scene_get_fg_pkg(cp_scene_t *sc, double now_s, bool need_fg) {
     if (!sc) return "";
     if (!need_fg) {
         sc->last_fg_pkg[0] = '\0';
+        sc->last_fg_check_s = -1000.0; /* never reuse pre-lock focus after wake */
         return "";
     }
 
     const char *env_pkg = getenv("CP_MOCK_FG_PKG");
     if (env_pkg) {
+        sc->last_fg_user = 0;
         snprintf(sc->last_fg_pkg, sizeof(sc->last_fg_pkg), "%s", env_pkg);
         return sc->last_fg_pkg;
     }
@@ -271,6 +298,7 @@ const char *scene_get_fg_pkg(cp_scene_t *sc, double now_s, bool need_fg) {
         char buf[CP_MAX_PKG_LEN];
         snprintf(mp, sizeof(mp), "%s/mock_fg_pkg", sc->sysfs_root);
         if (read_file_line(mp, buf, sizeof(buf)) == 0) {
+            sc->last_fg_user = 0;
             snprintf(sc->last_fg_pkg, sizeof(sc->last_fg_pkg), "%s", buf);
             return sc->last_fg_pkg;
         }
@@ -299,6 +327,7 @@ const char *scene_get_fg_pkg(cp_scene_t *sc, double now_s, bool need_fg) {
     }
 
     if (ctx.pkg[0]) {
+        sc->last_fg_user = ctx.user;
         snprintf(sc->last_fg_pkg, sizeof(sc->last_fg_pkg), "%s", ctx.pkg);
     }
     return sc->last_fg_pkg;

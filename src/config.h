@@ -4,6 +4,8 @@
 #include "common.h"
 #include <sys/types.h>
 
+typedef enum { GAME_POLICY_BYPASS, GAME_POLICY_CURRENT } game_policy_t;
+
 typedef struct {
     /* Runtime & polling */
     int dry_run;
@@ -30,6 +32,11 @@ typedef struct {
     /* Bypass settings */
     int bypass_manual;
     int bypass_auto_game;
+    game_policy_t game_policy;
+    int game_max_ma;
+    int bypass_temp_enable;
+    int bypass_temp_on_deci;
+    int bypass_temp_off_deci;
     int bypass_low_soc_guard;
     int bypass_min_soc;
     int bypass_pseudo_ma;
@@ -73,6 +80,7 @@ typedef struct {
     off_t games_size;
 } cp_config_t;
 
+bool config_temp_bypass_valid(const cp_config_t *cfg);
 void config_init_defaults(cp_config_t *cfg);
 int config_load_file(cp_config_t *cfg, const char *conf_path);
 int config_load_games(cp_config_t *cfg, const char *games_path);

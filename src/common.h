@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <time.h>
 
-#define CP_VERSION         "1.0.1"
+#define CP_VERSION         "1.1.0-beta.8"
 #define CP_MODULE_ID       "charge_pilot"
 #define CP_MAX_PATH        512
 #define CP_MAX_GAMES       256
@@ -50,7 +50,14 @@ typedef enum {
     ARB_NIGHT_CAP,
     ARB_THERMAL,
     ARB_CC,
-    ARB_CC_THERMAL_CLAMP
+    ARB_CC_THERMAL_CLAMP,
+    ARB_MANUAL_STOP,
+    ARB_TEMP_BYPASS,
+    ARB_GAME_CAP,
+    ARB_BYPASS_RETRY,
+    ARB_STOP_RETRY,
+    ARB_RESUME_RETRY,
+    ARB_SENSOR_MISSING
 } arb_state_t;
 
 static inline const char *charge_src_name(charge_src_t s) {
@@ -77,10 +84,17 @@ static inline const char *arb_state_name(arb_state_t st) {
     switch (st) {
         case ARB_UNPLUGGED:               return "unplugged";
         case ARB_HARD_CUTOFF:             return "hard_cutoff";
+        case ARB_MANUAL_STOP:             return "manual_stop";
         case ARB_SOC_LIMIT_BYPASS:        return "soc_limit_bypass";
         case ARB_SOC_LIMIT_STOP:          return "soc_limit_stop";
         case ARB_BYPASS_ACTIVE:           return "bypass_active";
         case ARB_BYPASS_DEFERRED_LOW_SOC: return "bypass_deferred_low_soc";
+        case ARB_TEMP_BYPASS:             return "temp_bypass";
+        case ARB_STOP_RETRY: return "stop_retry";
+        case ARB_RESUME_RETRY: return "resume_retry";
+        case ARB_SENSOR_MISSING: return "sensor_missing";
+        case ARB_BYPASS_RETRY:            return "bypass_retry";
+        case ARB_GAME_CAP:                return "game_cap";
         case ARB_NIGHT_CAP:               return "night_cap";
         case ARB_THERMAL:                 return "thermal";
         case ARB_CC:                      return "cc";

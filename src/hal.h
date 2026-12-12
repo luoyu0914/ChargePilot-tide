@@ -12,6 +12,7 @@ typedef struct {
     int soc;              /* 0..100 */
     int voltage_mv;       /* mV */
     long raw_current;     /* raw value from battery/current_now */
+    bool current_valid;   /* current_now read succeeded */
     int charge_ma;        /* normalized positive charging current (mA), negative if discharging */
     int power_mw;         /* estimated battery-side power (mW) */
     char status[32];      /* Charging / Discharging / Full / Not charging */

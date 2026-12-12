@@ -89,6 +89,125 @@ grep -q '"state": "thermal"' "$STATUS" || { echo "FAIL: expected thermal state";
   exit 1
 }
 
+# Exercise runtime-only session overrides without depending on the WebUI or
+# status fields beyond the standard control output.
+SESSION_REQUEST="$MODDIR/runtime/session.request"
+WIRED_NODE="$SYSROOT/sys/devices/platform/soc/soc:mca_charger_thermal/wired_chg_curr"
+USB_ONLINE="$SYSROOT/sys/class/power_supply/usb/online"
+session_request() {
+  printf '%s\n' "$@" > "$SESSION_REQUEST.tmp"
+  mv -f "$SESSION_REQUEST.tmp" "$SESSION_REQUEST"
+  for _ in 1 2 3 4 5; do
+    [ ! -e "$SESSION_REQUEST" ] && [ ! -e "${SESSION_REQUEST%.request}.processing" ] && return 0
+    sleep 1
+  done
+  echo 'FAIL: session request was not consumed'; return 1
+}
+wait_wired() {
+  for _ in 1 2 3 4 5; do
+    [ "$(cat "$WIRED_NODE")" = "$1" ] && return 0
+    sleep 1
+  done
+  echo "FAIL: wired limit expected $1, got $(cat "$WIRED_NODE")"; return 1
+}
+
+session_request amp_ma=3000 wall_deci=410 mode=cc bypass=1
+wait_wired 3000000
+session_request amp_ma=5000 amp_ma=6000
+wait_wired 3000000
+session_request amp_ma=5000 wall_deci=521
+wait_wired 3000000
+session_request amp_ma=3500
+wait_wired 3500000
+grep -Fq '"session_wall_deci": -1' "$STATUS"
+grep -Fq '"session_mode": -1' "$STATUS"
+grep -Fq '"session_bypass": -1' "$STATUS"
+printf 'Discharging\n' > "$SYSROOT/sys/class/power_supply/battery/status"
+printf '0\n' > "$USB_ONLINE"
+wait_wired 15600000
+printf '1\n' > "$USB_ONLINE"
+printf 'Charging\n' > "$SYSROOT/sys/class/power_supply/battery/status"
+wait_wired 3500000
+printf 'Discharging\n' > "$SYSROOT/sys/class/power_supply/battery/status"
+printf '0\n' > "$USB_ONLINE"
+wait_wired 15600000
+session_request amp_ma=2500
+sleep 11
+printf '1\n' > "$USB_ONLINE"
+printf 'Charging\n' > "$SYSROOT/sys/class/power_supply/battery/status"
+wait_wired 12000000
+session_request amp_ma=4000
+wait_wired 4000000
+session_request clear
+wait_wired 12000000
+
+# Exercise the same one-shot IPC used by the home button, not real sysfs.
+cp "$SCRIPT_DIR/module/charge-control.sh" "$MODDIR/charge-control.sh"
+for action in stop start; do
+  [ "$(sh "$MODDIR/charge-control.sh" status)" = "$action" ]
+  sh "$MODDIR/charge-control.sh" toggle
+  case "$action" in
+    stop) next=start; applied=true ;;
+    start) next=stop; applied=false ;;
+  esac
+  for attempt in 1 2 3 4 5; do
+    grep -q "\"manual_charge_action\": \"$next\"" "$STATUS" && break
+    sleep 1
+  done
+  grep -q "\"manual_charge_action\": \"$next\"" "$STATUS"
+  grep -q "\"applied_stop\": $applied" "$STATUS"
+  if [ "$action" = stop ]; then
+    # Missing temperature is not a new charging session. Wait for both the
+    # failed read and a fresh successful sample, not the cached status file.
+    TEMP_NODE="$SYSROOT/sys/class/power_supply/battery/temp"
+    mv "$TEMP_NODE" "$TEMP_NODE.saved"
+    for i in 1 2 3 4 5; do
+      grep -q 'sensor read failed' "$MODDIR/runtime/daemon.log" && break
+      sleep 1
+    done
+    grep -q 'sensor read failed' "$MODDIR/runtime/daemon.log"
+    printf '341\n' > "$TEMP_NODE"
+    for i in 1 2 3 4 5; do
+      grep -q '"temp_c": 34.1,' "$STATUS" && break
+      sleep 1
+    done
+    grep -q '"temp_c": 34.1,' "$STATUS"
+    grep -q '"state": "manual_stop"' "$STATUS"
+    grep -q '"applied_stop": true' "$STATUS"
+  fi
+done
+
+# Exercise complete cloud -> category -> app -> protected engine -> mock HAL path.
+# Do not install or touch real charging controls.
+wait_for_profile_status() {
+  for try in 1 2 3 4 5 6; do grep -Fq "$1" "$STATUS" && return 0; sleep 1; done
+  cat "$STATUS"; return 1
+}
+printf '%s\n' 'com.example.nav read active' > "$MODDIR/runtime/cloud-apps.tsv"
+printf '%s\n' 'category read MODE cc' 'category read CC_MA 2400' 'app com.example.nav WALL 385' \
+  'app com.example.nav KEEP_LOCKED 1' > "$MODDIR/app-rules.conf"
+echo interactive > "$SYSROOT/mock_screen"; echo com.example.nav > "$SYSROOT/mock_fg_pkg"
+wait_for_profile_status '"profile_category": "read"'
+grep -Fq '"active_wall_c": 38.5' "$STATUS"; grep -Fq '"target_ma": 2400' "$STATUS"
+session_request amp_ma=3000 wall_deci=420
+wait_wired 3000000
+wait_for_profile_status '"active_wall_c": 42.0'
+grep -Fq '"session_mode": -1' "$STATUS"
+grep -Fq '"session_bypass": -1' "$STATUS"
+session_request clear
+wait_wired 2400000
+echo idle > "$SYSROOT/mock_screen"
+wait_for_profile_status '"profile_retained": true'
+# A manual stop must preempt the locked profile.
+sh "$MODDIR/charge-control.sh" stop
+wait_for_profile_status '"state": "manual_stop"'
+sh "$MODDIR/charge-control.sh" start
+wait_for_profile_status '"state": "cc"'
+echo interactive > "$SYSROOT/mock_screen"; echo other.app > "$SYSROOT/mock_fg_pkg"
+wait_for_profile_status '"profile_pkg": ""'
+echo idle > "$SYSROOT/mock_screen"
+wait_for_profile_status '"screen": "idle"'
+
 echo "=== [2/6] Simulate temperature rise above wall (44.8C) -> thermal clamping ==="
 echo "448" > "$SYSROOT/sys/class/power_supply/battery/temp"
 sleep 2
@@ -135,11 +254,19 @@ sleep 4
   echo "FAIL: did not re-apply wired limit after replug"
   exit 1
 }
+session_request amp_ma=4000
+wait_wired 4000000
 sed -i 's/^DRY_RUN=0/DRY_RUN=1/' "$MODDIR/config.conf"
 sleep 2
 RESTORED_DRY=$(cat "$SYSROOT/sys/devices/platform/soc/soc:mca_charger_thermal/wired_chg_curr")
 [ "$RESTORED_DRY" = "15600000" ] || { echo "FAIL: DRY_RUN=1 did not restore 15600000 (got $RESTORED_DRY)"; exit 1; }
 grep -q '"effective_dry_run": true' "$STATUS" || { echo "FAIL: status.json did not reflect DRY_RUN=1"; exit 1; }
+
+grep -Fq '"session_active": false' "$STATUS"
+session_request amp_ma=5000
+if sh "$MODDIR/charge-control.sh" toggle || [ -e "$MODDIR/runtime/charge.request" ]; then
+  printf '%s\n' 'FAIL: shortcut accepted in dry-run mode'; exit 1
+fi
 
 echo "=== [7/7] Re-enable active mode & send SIGTERM -> graceful exit and OEM restoration ==="
 sed -i 's/^DRY_RUN=1/DRY_RUN=0/' "$MODDIR/config.conf"
@@ -155,6 +282,13 @@ DPID=""
 RESTORED_EXIT=$(cat "$SYSROOT/sys/devices/platform/soc/soc:mca_charger_thermal/wired_chg_curr")
 [ "$RESTORED_EXIT" = "15600000" ] || { echo "FAIL: SIGTERM did not restore 15600000 (got $RESTORED_EXIT)"; exit 1; }
 grep -q '"running": false' "$STATUS" || { echo "FAIL: status.json did not mark running=false"; exit 1; }
+
+# Startup discards requests from a prior process instead of replaying them.
+printf 'amp_ma=3000\n' > "$SESSION_REQUEST"
+"$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" --once
+[ ! -e "$SESSION_REQUEST" ]
+grep -Fq '"session_active": false' "$STATUS"
+grep -Fq '"target_ma": 12000' "$STATUS"
 
 # Verify auto-degrade to Dry-Run on unknown readonly device
 RO_SYS="$WORKDIR/ro_sysfs"
@@ -172,4 +306,31 @@ echo "2000000" > "$RO_SYS/sys/class/power_supply/battery/current_now"
 "$DAEMON_BIN" --moddir "$RO_MOD" --sysfs-root "$RO_SYS" --once
 grep -q '"auto_dry_run": true' "$RO_MOD/runtime/status.json" || { echo "FAIL: readonly backend did not auto-degrade to Dry-Run"; exit 1; }
 
-echo "PASS: mock_loop_test.sh all 6 closed-loop stages + readonly auto-degrade verified!"
+# Probe a writable true-bypass node, then fail an actual write after probe.
+BYPASS_NODE="$RO_SYS/sys/class/power_supply/battery/test_bypass"
+printf '0\n' > "$BYPASS_NODE"
+printf '%s\n' DRY_RUN=0 POLL_SEC=1 BYPASS_TEMP_ENABLE=1 HAL_OVERRIDE_ENABLE=1 HAL_STOP_IS_BYPASS=1 HAL_STOP_ON_VAL=1 HAL_STOP_OFF_VAL=0 HAL_STOP_NODE=/sys/class/power_supply/battery/test_bypass > "$RO_MOD/config.conf"
+"$DAEMON_BIN" --moddir "$RO_MOD" --sysfs-root "$RO_SYS" &
+DPID=$!
+STATUS="$RO_MOD/runtime/status.json"
+wait_status() {
+  for i in 1 2 3 4 5 6; do grep -Fq "$1" "$STATUS" && return 0; sleep 1; done
+  return 1
+}
+wait_status '"true_bypass": true'
+SESSION_REQUEST="$RO_MOD/runtime/session.request"
+session_request bypass=1
+wait_status '"reason": "session_true_bypass"'
+[ "$(cat "$BYPASS_NODE")" = 1 ]
+session_request bypass=0
+wait_status '"applied_bypass": false'
+[ "$(cat "$BYPASS_NODE")" = 0 ]
+rm "$BYPASS_NODE"; mkdir "$BYPASS_NODE"
+printf '425\n' > "$RO_SYS/sys/class/power_supply/battery/temp"
+wait_status '"state": "bypass_retry"'
+grep -q '"applied_bypass": false' "$STATUS"
+rmdir "$BYPASS_NODE"; printf '0\n' > "$BYPASS_NODE"
+wait_status '"state": "temp_bypass"'
+grep -q '"applied_bypass": true' "$STATUS"
+[ "$(cat "$BYPASS_NODE")" = 1 ]
+echo "PASS: closed-loop checks including sensor failure, bypass write failure and recovery"

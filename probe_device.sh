@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# ChargePilot Standalone Hardware Interface Probe (STRICTLY READ-ONLY)
+# ChargePilot-tide Standalone Hardware Interface Probe (STRICTLY READ-ONLY)
 # Inspects power_supply, Xiaomi MCA, IMiCharge HAL, and generic control nodes
 # without writing to any /sys node or modifying system state.
 
@@ -40,7 +40,7 @@ check_node() {
   fi
 }
 
-echo "=== ChargePilot Read-Only Device Probe ==="
+echo "=== ChargePilot-tide Read-Only Device Probe ==="
 echo "timestamp: $(date '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null || date)"
 echo "uid: $(id -u 2>/dev/null || echo unknown)"
 echo "device: $(getprop ro.product.device 2>/dev/null || echo unknown)"

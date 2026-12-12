@@ -2,6 +2,7 @@
 *.zip
 SHA256SUMS.txt
 module/bin/charged
+module/bin/app-sync-parser
 build/
 *.o
 

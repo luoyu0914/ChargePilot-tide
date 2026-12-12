@@ -22,6 +22,19 @@ static int parse_int_clamped(const char *s, int fallback, int lo, int hi) {
     return (int)v;
 }
 
+/* Reject rather than clamp a typo into an actionable bypass threshold. */
+static int parse_bypass_temp(const char *s) {
+    char *end;
+    long v = strtol(s, &end, 10);
+    return (end != s && !*end && v >= 300 && v <= 520) ? (int)v : 0;
+}
+
+bool config_temp_bypass_valid(const cp_config_t *cfg) {
+    return cfg->bypass_temp_off_deci >= 300 && cfg->bypass_temp_on_deci <= 520 &&
+           cfg->bypass_temp_off_deci < cfg->bypass_temp_on_deci &&
+           cfg->bypass_temp_on_deci < cfg->hard_cutoff_deci;
+}
+
 static void trim_inplace(char *s) {
     if (!s) return;
     size_t len = strlen(s);
@@ -89,6 +102,11 @@ void config_init_defaults(cp_config_t *cfg) {
 
     cfg->bypass_manual = 0;
     cfg->bypass_auto_game = 1;
+    cfg->game_policy = GAME_POLICY_BYPASS;
+    cfg->game_max_ma = 2000;
+    cfg->bypass_temp_enable = 0;
+    cfg->bypass_temp_on_deci = 420;
+    cfg->bypass_temp_off_deci = 390;
     cfg->bypass_low_soc_guard = 1;
     cfg->bypass_min_soc = 20;
     cfg->bypass_pseudo_ma = 1200;
@@ -220,6 +238,16 @@ int config_load_file(cp_config_t *cfg, const char *conf_path) {
             cfg->bypass_manual = parse_int_clamped(val, cfg->bypass_manual, 0, 1);
         } else if (strcmp(key, "BYPASS_AUTO_GAME") == 0) {
             cfg->bypass_auto_game = parse_int_clamped(val, cfg->bypass_auto_game, 0, 1);
+        } else if (strcmp(key, "GAME_POLICY") == 0) {
+            cfg->game_policy = strcmp(val, "current") == 0 ? GAME_POLICY_CURRENT : GAME_POLICY_BYPASS;
+        } else if (strcmp(key, "GAME_MAX_MA") == 0) {
+            cfg->game_max_ma = parse_int_clamped(val, cfg->game_max_ma, 500, 25000);
+        } else if (strcmp(key, "BYPASS_TEMP_ENABLE") == 0) {
+            cfg->bypass_temp_enable = strcmp(val, "1") == 0;
+        } else if (strcmp(key, "BYPASS_TEMP_ON") == 0) {
+            cfg->bypass_temp_on_deci = parse_bypass_temp(val);
+        } else if (strcmp(key, "BYPASS_TEMP_OFF") == 0) {
+            cfg->bypass_temp_off_deci = parse_bypass_temp(val);
         } else if (strcmp(key, "BYPASS_LOW_SOC_GUARD") == 0) {
             cfg->bypass_low_soc_guard = parse_int_clamped(val, cfg->bypass_low_soc_guard, 0, 1);
         } else if (strcmp(key, "BYPASS_MIN_SOC") == 0) {
@@ -265,6 +293,9 @@ int config_load_file(cp_config_t *cfg, const char *conf_path) {
         }
     }
     fclose(fp);
+
+    /* Check the complete temperature band after reading HARD_CUTOFF_TEMP too. */
+    if (!config_temp_bypass_valid(cfg)) cfg->bypass_temp_enable = 0;
 
     /* Ensure consistency invariants */
     if (cfg->soc_min >= cfg->soc_max) {

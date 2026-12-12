@@ -2,7 +2,7 @@
 MODDIR=${0%/*}
 STATUS="$MODDIR/runtime/status.json"
 
-echo "=== ChargePilot Status ==="
+echo "=== ChargePilot-tide Status ==="
 if [ -f "$STATUS" ]; then
   cat "$STATUS"
 else

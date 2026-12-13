@@ -102,6 +102,7 @@ void config_init_defaults(cp_config_t *cfg) {
 
     cfg->bypass_manual = 0;
     cfg->bypass_auto_game = 1;
+    cfg->game_bypass_grace = 0;
     cfg->game_policy = GAME_POLICY_BYPASS;
     cfg->game_max_ma = 2000;
     cfg->bypass_temp_enable = 0;
@@ -238,6 +239,8 @@ int config_load_file(cp_config_t *cfg, const char *conf_path) {
             cfg->bypass_manual = parse_int_clamped(val, cfg->bypass_manual, 0, 1);
         } else if (strcmp(key, "BYPASS_AUTO_GAME") == 0) {
             cfg->bypass_auto_game = parse_int_clamped(val, cfg->bypass_auto_game, 0, 1);
+        } else if (strcmp(key, "GAME_BYPASS_GRACE") == 0) {
+            cfg->game_bypass_grace = strcmp(val, "1") == 0;
         } else if (strcmp(key, "GAME_POLICY") == 0) {
             cfg->game_policy = strcmp(val, "current") == 0 ? GAME_POLICY_CURRENT : GAME_POLICY_BYPASS;
         } else if (strcmp(key, "GAME_MAX_MA") == 0) {

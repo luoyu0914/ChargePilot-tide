@@ -1,9 +1,11 @@
 #include "engine.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 #define HARD_CUTOFF_HYST_DECI 15   /* 1.5 degC recovery hysteresis */
+#define GAME_GRACE_S          15.0
 #define TIGHTEN_COOLDOWN_S    6.0
 #define RELAX_COOLDOWN_S      20.0
 
@@ -75,6 +77,7 @@ bool engine_parse_session_request(const char *text, size_t len, cp_session_overr
 
 void engine_reset_session(cp_engine_t *eng) {
     if (!eng) return;
+    eng->game_grace = (game_grace_t){0};
     predictor_reset(&eng->predictor);
     eng->hard_cutoff_active = false;
     eng->manual_stop = false;
@@ -141,13 +144,14 @@ static int compute_thermal_ceiling(const cp_config_t *cfg, const engine_input_t 
     return ceil_ma;
 }
 
-static void update_thermal_stepper(cp_engine_t *eng, const cp_config_t *cfg, const engine_input_t *in,
+static int update_thermal_stepper(cp_engine_t *eng, const cp_config_t *cfg, const engine_input_t *in,
                                    int active_wall, int ceil_ma, const pred_result_t *pred) {
     if (eng->thermal_ma <= 0 || !eng->thermally_throttled) {
         eng->thermal_ma = ceil_ma;
     }
     eng->thermal_ma = clamp_int(eng->thermal_ma, cfg->min_safe_ma, ceil_ma);
 
+    int before = eng->thermal_ma;
     if (pred->signal == PRED_TIGHTEN_UPPER || pred->signal == PRED_TIGHTEN_FORECAST) {
         if ((in->now_s - eng->last_tighten_s) >= TIGHTEN_COOLDOWN_S) {
             bool severe = (in->temp_deci_c >= active_wall + cfg->band_deci + 10) ||
@@ -180,6 +184,7 @@ static void update_thermal_stepper(cp_engine_t *eng, const cp_config_t *cfg, con
             eng->last_relax_s = in->now_s;
         }
     }
+    return eng->thermal_ma - before;
 }
 
 engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const engine_input_t *in) {
@@ -197,6 +202,10 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
     const cp_session_override_t *session = !cfg->dry_run && engine_session_active(in->session) ? in->session : NULL;
     const cp_config_t *global = in->global_cfg ? in->global_cfg : cfg;
     engine_report_session(&out, session);
+    /* Consume the latch every tick. Any early return (stop, SOC, hard cutoff,
+     * unplug, etc.) cancels it unless a qualifying game renews it below. */
+    game_grace_t previous = eng->game_grace;
+    eng->game_grace = (game_grace_t){0};
     if (in->src == CHG_SRC_NONE) {
         engine_reset_session(eng);
         snprintf(out.reason, sizeof(out.reason), "unplugged");
@@ -365,6 +374,9 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
     bool manual_bypass = wired && cfg->bypass_manual && !session_bypass_set;
     bool bypass_req = manual_bypass || eng->temp_bypass_active ||
                       (!session_bypass_set && game_hit && cfg->game_policy == GAME_POLICY_BYPASS && !fallback_current);
+    bool grace_eligible = wired && cfg->game_bypass_grace && !cfg->dry_run &&
+                          in->screen == SCREEN_INTERACTIVE && !session_bypass_set &&
+                          (in->hal_caps & (HAL_CAP_TRUE_BYPASS | HAL_CAP_PSEUDO_BYPASS));
     bool night_active = cfg->night_enable &&
                         engine_is_night_time(in->local_min_of_day, cfg->night_start_min, cfg->night_end_min);
     if (bypass_req && !eng->bypass_guard_active) {
@@ -380,8 +392,20 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
             snprintf(out.reason, sizeof(out.reason), "temp_bypass_%.1fC", in->temp_deci_c / 10.0);
         } else {
             snprintf(out.reason, sizeof(out.reason), "game_bypass:%.64s", in->fg_pkg);
+            if (grace_eligible && (!in->app_resolved || in->app_is_game))
+                eng->game_grace.target_ma = out.target_ma;
         }
         return out;
+    }
+
+    /* Never initiate a new bypass here. Keep the current foreground policy
+     * in force, including its own lower ceilings, while delaying release. */
+    bool holding = grace_eligible && previous.target_ma > 0 && in->bypass_applied &&
+                   !bypass_req && !game_hit && !in->app_is_game && !in->block_game_grace;
+    if (holding) {
+        if (!previous.deadline_s) previous.deadline_s = in->now_s + GAME_GRACE_S;
+        double remaining = previous.deadline_s - in->now_s;
+        holding = remaining > 0 && remaining <= GAME_GRACE_S;
     }
 
     /* =====================================================================
@@ -394,7 +418,9 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
         if (session->amp_ma < thermal_ceil_ma)
             thermal_ceil_ma = clamp_int(session->amp_ma, cfg->min_safe_ma, thermal_ceil_ma);
     }
-    update_thermal_stepper(eng, cfg, in, active_wall, thermal_ceil_ma, &out.pred);
+    out.thermal_ceiling_ma = thermal_ceil_ma;
+    out.thermal_step_ma = update_thermal_stepper(eng, cfg, in, active_wall, thermal_ceil_ma, &out.pred);
+    out.thermal_limit_ma = eng->thermal_ma;
 
     int base_ma = eng->thermal_ma;
     arb_state_t base_state = ARB_THERMAL;
@@ -453,7 +479,7 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
     if (session && session->bypass == 1 && !session_true_bypass && base_state != ARB_NIGHT_CAP && base_state != ARB_GAME_CAP) {
         snprintf(base_reason, sizeof(base_reason), "session_no_true_bypass_limit_%dmA", base_ma);
     }
-    if (eng->bypass_guard_active && (bypass_req || session_true_bypass)) { /* Low SOC: slow-charge, never raise a stricter charging limit. */
+    if (eng->bypass_guard_active && (bypass_req || session_true_bypass || holding)) { /* Low SOC: slow-charge, never raise a stricter charging limit. */
         int guard_ma = clamp_int(cfg->bypass_pseudo_ma, cfg->min_safe_ma, thermal_ceil_ma);
         if (base_ma > guard_ma) base_ma = guard_ma;
         base_state = ARB_BYPASS_DEFERRED_LOW_SOC;
@@ -463,6 +489,15 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
         /* Some backends report a maximum below the configured safe floor. */
         int hal_max_ma = wired ? in->hal_wired_max_ma : in->hal_wireless_max_ma;
         if (hal_max_ma > 0 && base_ma > hal_max_ma) base_ma = hal_max_ma;
+    }
+    if (holding && !eng->bypass_guard_active) {
+        eng->game_grace = previous;
+        out.game_grace_sec = (int)ceil(previous.deadline_s - in->now_s);
+        out.state = ARB_BYPASS_ACTIVE;
+        out.want_bypass = true;
+        out.target_ma = base_ma < previous.target_ma ? base_ma : previous.target_ma;
+        snprintf(out.reason, sizeof(out.reason), "game_bypass_grace");
+        return out;
     }
     if (session_true_bypass && !eng->bypass_guard_active) {
         int bypass_ma = clamp_int(cfg->bypass_pseudo_ma, 200, hw_max_ma);

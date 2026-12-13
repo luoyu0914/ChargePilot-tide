@@ -99,13 +99,14 @@ void telemetry_log(cp_telemetry_t *tel, const char *level, const char *fmt, ...)
 int telemetry_write_status(cp_telemetry_t *tel,
                            bool running,
                            bool auto_dry_run,
+                           const cp_config_t *global,
                            const cp_config_t *cfg,
                            const cp_hal_t *hal,
                            const sensor_snapshot_t *sens,
                            const engine_decision_t *dec,
                            screen_state_t screen,
                            const char *fg_pkg) {
-    if (!tel || !cfg || !hal || !sens || !dec) return -1;
+    if (!tel || !global || !cfg || !hal || !sens || !dec) return -1;
 
     char tmp_path[CP_MAX_PATH];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", tel->status_path);
@@ -136,8 +137,55 @@ int telemetry_write_status(cp_telemetry_t *tel,
     bool effective_dry_run = (cfg->dry_run != 0) || auto_dry_run;
     long ts = (long)time(NULL);
 
+    bool valid = running && sens->valid && dec->state != ARB_SENSOR_MISSING;
+    bool plugged = valid && sens->src != CHG_SRC_NONE;
+    bool wired = sens->src == CHG_SRC_WIRED;
+    const char *bp = hal->bypass_result ? hal->bypass_result : "none";
+    const char *limit = !plugged ? "idle" : effective_dry_run ? "observe" :
+        !(wired ? hal->wired_node[0] : hal->wireless_node[0]) ? "unsupported" :
+        hal->limit_write_failed ? "failed" : "ok";
+    const char *mode = charge_mode_name(dec->session_mode >= 0 ? (charge_mode_t)dec->session_mode : cfg->charge_mode);
+    const char *state = running ? arb_state_name(dec->state) : "stopped";
+    const char *signal = plugged ? pred_signal_name(dec->pred.signal) : "none";
+    /* Do not log package identifiers or a new event for every temperature tick. */
+    char key[sizeof(tel->policy_key)];
+    snprintf(key, sizeof(key),
+             "state=%s src=%s mode=%s dry=%d target=%d wall=%d signal=%s category=%s retained=%d "
+             "session=%d,%d,%d,%d bypass=%d bp=%s stop=%d limit=%s ceiling=%d grace=%d",
+             state, valid ? charge_src_name(sens->src) : "unknown", mode, effective_dry_run,
+             plugged ? dec->target_ma : -1, plugged ? dec->active_wall_deci_c : 0,
+             signal, dec->profile_category[0] ? dec->profile_category : "-", dec->profile_retained,
+             dec->session_amp_ma, dec->session_wall_deci, dec->session_mode, dec->session_bypass,
+             dec->want_bypass, bp, dec->want_charge_stop, limit, plugged ? dec->thermal_ceiling_ma : 0,
+             plugged && dec->game_grace_sec > 0);
+    bool profile_changed = strcmp(tel->last_profile, dec->profile_pkg) != 0;
+    if (strcmp(key, tel->policy_key) || profile_changed || (plugged && dec->thermal_step_ma)) {
+        char reason[sizeof(dec->reason)];
+        snprintf(reason, sizeof(reason), "%s", dec->reason);
+        reason[strcspn(reason, ":")] = '\0';
+        telemetry_log(tel, "POLICY", "%s changed=%d temp=%.1f pred=%.2f slope=%.3f step=%d reason=%s",
+                      key, profile_changed, valid ? sens->temp_deci_c / 10.0 : 0,
+                      plugged ? dec->pred.pred_temp_c : 0, plugged ? dec->pred.slope_c_per_min : 0,
+                      plugged ? dec->thermal_step_ma : 0, reason);
+        strcpy(tel->policy_key, key);
+        snprintf(tel->last_profile, sizeof(tel->last_profile), "%s", dec->profile_pkg);
+    }
+    fprintf(fp, "{\n"
+            "  \"sample_valid\": %s,\n"
+            "  \"game_grace_sec\": %d,\n"
+            "  \"global_wired_ma\": %d, \"global_wireless_ma\": %d, \"global_screen_ma\": %d,\n"
+            "  \"hal_wired_max_ma\": %d, \"hal_wireless_max_ma\": %d,\n"
+            "  \"policy_max_ma\": %d, \"policy_screen_ma\": %d,\n"
+            "  \"thermal_ceiling_ma\": %d, \"thermal_limit_ma\": %d, \"thermal_step_ma\": %d,\n"
+            "  \"pred_horizon_s\": %d, \"bypass_result\": \"%s\", \"limit_result\": \"%s\",\n",
+            valid ? "true" : "false", plugged ? dec->game_grace_sec : 0,
+            global->max_ma_wired, global->max_ma_wireless, global->max_ma_screen_on,
+            hal->wired_hw_max_ma, hal->wireless_hw_max_ma,
+            !plugged ? 0 : wired ? cfg->max_ma_wired : cfg->max_ma_wireless,
+            plugged && wired && screen == SCREEN_INTERACTIVE ? cfg->max_ma_screen_on : 0,
+            plugged ? dec->thermal_ceiling_ma : 0, plugged ? dec->thermal_limit_ma : 0,
+            plugged ? dec->thermal_step_ma : 0, cfg->pred_horizon_s, bp, limit);
     fprintf(fp,
-            "{\n"
             "  \"version\": \"%s\",\n"
             "  \"ts\": %ld,\n"
             "  \"pid\": %d,\n"
@@ -210,8 +258,8 @@ int telemetry_write_status(cp_telemetry_t *tel,
             cfg->dry_run ? "true" : "false",
             auto_dry_run ? "true" : "false",
             effective_dry_run ? "true" : "false",
-            charge_mode_name(cfg->charge_mode),
-            running ? arb_state_name(dec->state) : "stopped",
+            mode,
+            state,
             e_reason,
             charge_src_name(sens->src),
             e_proto,
@@ -229,7 +277,7 @@ int telemetry_write_status(cp_telemetry_t *tel,
             sens->soc,
             sens->voltage_mv,
             sens->charge_ma,
-            sens->current_valid ? "true" : "false",
+            valid && sens->current_valid ? "true" : "false",
             sens->raw_current,
             sens->power_mw,
             dec->target_ma,

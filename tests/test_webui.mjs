@@ -18,7 +18,13 @@ assert.equal(externalUrlRe.test(html), false, "index.html must not contain exter
 assert.equal(externalUrlRe.test(css), false, "style.css must not contain external URLs");
 assert.equal(externalUrlRe.test(js), false, "app.js must not contain external URLs");
 
-// 2. Verify all four required tabs & key interactive elements exist in index.html
+// The policy subpage is internal. Every static id, setting group and accessible control is unique.
+const allIds = [...html.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
+assert.equal(allIds.length, new Set(allIds).size);
+assert.equal((html.match(/class="tab-btn/g) || []).length, 3);
+for (const m of html.matchAll(/<label for="([^"]+)"/g)) assert.ok(allIds.includes(m[1]), m[1]);
+for (const key of ['heat','current','game','bypass','soc','night','limits','feedback','device','cloud','thermal','log'])
+  assert.ok(html.includes(`<details class="fold" id="group-${key}">`));
 for (const id of [
   "tab-home", "tab-thermal", "tab-scenes", "tab-diag",
   "quick-dry-run", "quick-bypass-manual", "trend-svg",
@@ -162,6 +168,18 @@ const mockExec = (cmd) => {
   if (catM) return { errno: 0, stdout: mockFs[catM[1]] || "", stderr: "" };
   const tailM = cmd.match(/^tail -n \d+ '([^']+)'/);
   if (tailM) return { errno: 0, stdout: mockFs[tailM[1]] || "", stderr: "" };
+  const chunk = cmd.match(/^printf '%s' '(\S+)' \| base64 -d (>>?) '([^']+\.partial)'$/);
+  if (chunk) {
+    assert.ok(cmd.length < 50000);
+    mockFs[chunk[3]] = (chunk[2] === '>>' ? mockFs[chunk[3]] : '') + Buffer.from(chunk[1], 'base64').toString('binary');
+    return {errno: 0};
+  }
+  const mv = cmd.match(/^mv -f '([^']+\.partial)' '([^']+)'$/);
+  if (mv) {
+    mockFs[mv[2]] = Buffer.from(mockFs[mv[1]], 'binary').toString('utf8');
+    delete mockFs[mv[1]];
+    return {errno: 0};
+  }
   const writeM = cmd.match(/printf '%s' '([^']+)' \| base64 -d > '([^']+)\.tmp(?:\.\$\$)?' && mv -f/);
   if (writeM) {
     mockFs[writeM[2]] = Buffer.from(writeM[1], "base64").toString("utf8");
@@ -212,15 +230,28 @@ vm.runInNewContext(js, sandbox, { filename: "app.js" });
 await new Promise((r) => setTimeout(r, 20));
 
 // Verify Home tab rendering & SVG chart
+assert.match(byId.get("version-warning").textContent, /不一致/);
 assert.equal(byId.get("m-temp").textContent, "35.2 °C");
 assert.equal(byId.get("m-curr").textContent, "6500 mA");
+assert.equal(byId.get('m-voltage').textContent, '4.12 V');
+assert.equal(byId.get('m-power').textContent, '26.8 W');
+assert.equal(byId.get('charge-mark').hidden, false);
+assert.equal(byId.get('m-soc').getAttribute('data-unit'), '%');
+assert.equal(byId.get('summary-game').textContent, '关闭');
+byId.get('plot-power').dispatch('click');
+assert.equal(byId.get('temp-panel').hidden, true);
+assert.equal(byId.get('power-panel').hidden, false);
+assert.equal(byId.get('plot-power').getAttribute('aria-pressed'), 'true');
+byId.get('plot-temp').dispatch('click');
+assert.equal(byId.get('temp-panel').hidden, false);
+assert.equal(byId.get('power-panel').hidden, true);
 assert.ok(byId.get("trend-svg").innerHTML.includes("<path"), "SVG trend chart should render paths");
 assert.equal(byId.get("cfg-band").value, "3", "BAND=3 (±0.3C) should populate cleanly");
 
 // Old configs preserve the existing game switch and acquire compatible defaults.
 const confPath = "/data/adb/modules/charge_pilot/config.conf";
 const sceneDefaults = {
-  BYPASS_AUTO_GAME: "0", GAME_POLICY: "bypass", GAME_MAX_MA: "2000",
+  BYPASS_AUTO_GAME: "0", GAME_BYPASS_GRACE: "0", GAME_POLICY: "bypass", GAME_MAX_MA: "2000",
   BYPASS_TEMP_ENABLE: "0", BYPASS_TEMP_ON: "420", BYPASS_TEMP_OFF: "390"
 };
 function assertSaved(entries) {
@@ -228,6 +259,7 @@ function assertSaved(entries) {
   for (const [key, value] of Object.entries(entries)) assert.ok(lines.includes(`${key}=${value}`), key);
 }
 assert.equal(byId.get("cfg-bypass-auto").checked, false);
+assert.equal(byId.get("cfg-game-grace").checked, false);
 assert.equal(byId.get("cfg-bypass-temp-enable").checked, false);
 assert.equal(byId.get("cfg-game-policy").value, "bypass");
 assert.equal(byId.get("lbl-game-max-ma").textContent, "2000 mA");
@@ -285,6 +317,7 @@ byId.get("cfg-bypass-temp-on").dispatch("input");
 assert.equal(byId.get("lbl-bypass-temp-on").textContent, "43.2 °C");
 assert.equal(byId.get("lbl-bypass-temp-off").textContent, "39.8 °C");
 byId.get("cfg-bypass-auto").checked = true;
+byId.get("cfg-game-grace").checked = true;
 byId.get("cfg-game-policy").value = "current";
 byId.get("cfg-game-max-ma").value = "3000";
 
@@ -296,12 +329,14 @@ assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("BYPASS_
 
 const customScenes = {
   BYPASS_TEMP_ENABLE: "1", BYPASS_TEMP_ON: "432", BYPASS_TEMP_OFF: "398",
-  BYPASS_AUTO_GAME: "1", GAME_POLICY: "current", GAME_MAX_MA: "3000"
+  BYPASS_AUTO_GAME: "1", GAME_BYPASS_GRACE: "1", GAME_POLICY: "current", GAME_MAX_MA: "3000"
 };
 assertSaved({ ...customScenes, NIGHT_MAX_MA: "2000", MAX_MA_WIRED: "12345", FUTURE_KEY: "keep=me" });
 await sandbox.__CP_UI__.loadInitialConfig();
 assert.equal(byId.get("cfg-bypass-temp-enable").checked, true);
 assert.equal(byId.get("cfg-game-policy").value, "current");
+assert.equal(byId.get("cfg-game-grace").checked, true);
+assert.equal(byId.get('summary-game').textContent, '只限流');
 assert.equal(byId.get("lbl-game-max-ma").textContent, "3000 mA");
 byId.get("quick-dry-run").checked = false;
 byId.get("btn-save-scenes").dispatch("click");
@@ -344,6 +379,12 @@ for (const [state, text, target] of [["bypass_retry", "旁路未生效，等待�
   assert.equal(byId.get("m-target").textContent, target < 0 ? "—" : `${target} mA`);
 }
 
+mockFs[runtime + "status.json"] = JSON.stringify({...paused, state:"bypass_active", applied_bypass:true,
+  game_grace_sec:12, reason:"game_bypass_grace", effective_dry_run:false});
+await sandbox.__CP_UI__.pollTelemetry();
+assert.match(byId.get("hdr-state-pill").textContent, /游戏模拟旁路保持.*12 秒/);
+assert.match(byId.get("overview-reason").textContent, /切回游戏/);
+assert.match(byId.get("diag-reason").textContent, /12 秒/);
 assert.equal(byId.has("btn-add-game"), false);
 assert.ok(byId.has("session-form"));
 mockFs[runtime + "status.json"] = JSON.stringify({ ...paused, current_valid: false,
@@ -386,18 +427,70 @@ assert.equal(sandbox.__CP_UI__.parseHistoryCsv("1,35,36,40,4000,5000,56,thermal,
 assert.equal(sandbox.__CP_UI__.parseHistoryCsv("1,35,36,40,4000,5000,56,thermal,wired")[0].power, null);
 
 // Verify Diag tab switch, log viewer, reprobe, and snapshot export
+const version = fs.readFileSync(path.join(webroot, '../module.prop'), 'utf8').match(/^version=v(.+)$/m)[1];
+const fixture = {...paused, version, global_wired_ma:25000, hal_wired_max_ma:22000, target_ma:22000,
+  state:'bypass_active', source:'wired', screen:'interactive', wired_readback:22000000, thermal_step_ma:-1500,
+  pred_signal:'tighten_forecast', thermal_limit_ma:10000, bypass_result:'enable_failed', want_bypass:true,
+  reason:'game_bypass:com.private.app', fg_pkg:'com.private.app', profile_pkg:'com.private.app'};
+mockFs[runtime + 'status.json'] = JSON.stringify(fixture);
+await sandbox.__CP_UI__.pollTelemetry();
+const pairText = el => el.children.map(node => node.textContent).join('：');
+const gridText = id => byId.get(id).children.map(pairText).join(' ');
+assert.equal(byId.get('version-warning').classList.contains('hidden'), true);
+assert.match(gridText('diag-values'), /有线全局设置：25000 mA.*有线适配上限：22000 mA.*节点回读：22000 mA/);
+assert.match(gridText('diag-thermal'), /预测触发收紧.*本轮步进：-1500 mA/);
+assert.match(gridText('diag-bypass'), /模拟旁路.*开启失败/);
+assert.match(byId.get('diag-limit-note').textContent, /高于/);
+assert.equal(byId.get('hdr-state-pill').textContent, '旁路命令失败');
+mockFs[runtime + 'daemon.log'] += '2026-12-12T06:19:20Z [INFO] state=bypass_active target=1200mA temp=40.6C pred=41.00C soc=70% src=wired dry=0 reason=game_bypass:com.private.app\n' +
+  '2026-12-12T06:19:25Z [POLICY] state=thermal src=wired mode=thermal dry=0 target=10000 wall=435 signal=tighten_forecast category=game temp=42.5 pred=45.15 slope=2.2 step=-1500 reason=thermal_tighten_forecast_10000mA\n';
 tabBtns[3].dispatch("click");
 await new Promise((r) => setTimeout(r, 10));
 assert.ok(byId.get("diag-log-box").textContent.includes("ChargePilot started"));
 byId.get("btn-reprobe").dispatch("click");
 assert.ok(executedCmds.some((c) => c.includes("reprobe.trigger")));
+byId.get('export-open').dispatch('click');
+assert.equal(byId.get('export-sheet').open, true);
+byId.get('diag-include-app').checked = true;
+byId.get('export-cancel').dispatch('click');
+assert.equal(byId.get('export-sheet').open, false);
+byId.get('export-open').dispatch('click');
+assert.equal(byId.get('diag-include-app').checked, false);
 byId.get("btn-export-diag").dispatch("click");
+assert.equal(byId.get('export-sheet').open, false);
 await new Promise((r) => setTimeout(r, 20));
 const diagKey = Object.keys(mockFs).find((k) => k.startsWith("/sdcard/Download/charge_pilot_diag_"));
 assert.ok(diagKey, "diagnostic snapshot file should be exported");
 const diagJson = JSON.parse(mockFs[diagKey]);
 assert.ok(Array.isArray(diagJson.log_tail) && diagJson.log_tail.length > 0, "diagnostic export should include log_tail");
 
+assert.equal(diagJson.versions.match, true);
+assert.equal(diagJson.history.length, 3);
+assert.equal(diagJson.history[0].power_mw, null);
+assert.equal(diagJson.policy_events.length, 2);
+assert.equal(diagJson.policy_events[0].target_ma, 1200);
+assert.equal(diagJson.policy_events[1].step_ma, -1500);
+assert.equal(diagJson.policy_events[1].wall_c, 43.5);
+assert.doesNotMatch(mockFs[diagKey], /com\.private|com\.miHoYo/);
+assert.equal(byId.get('diag-events').children.length, 2);
+const oldHistory = mockFs[runtime + 'history.csv'], oldLog = mockFs[runtime + 'daemon.log'];
+mockFs[runtime + 'history.csv'] = oldHistory.repeat(50);
+mockFs[runtime + 'daemon.log'] = oldLog.repeat(30);
+byId.get('diag-include-app').checked = true;
+byId.get('btn-export-diag').dispatch('click');
+await new Promise(r => setTimeout(r, 20));
+const big = JSON.parse(mockFs[Object.keys(mockFs).filter(k => k.startsWith('/sdcard/Download/charge_pilot_diag_')).at(-1)]);
+assert.equal(big.status.fg_pkg, 'com.private.app');
+assert.equal(big.history.length, 120);
+assert.equal(big.policy_events.length, 30);
+assert.ok(executedCmds.some(cmd => cmd.includes('.partial')));
+assert.equal(byId.get('diag-include-app').checked, false);
+mockFs[runtime + 'history.csv'] = oldHistory;
+mockFs[runtime + 'daemon.log'] = oldLog;
+mockFs[runtime + 'status.json'] = JSON.stringify({...fixture, source:'none', state:'unplugged', target_ma:-1});
+await sandbox.__CP_UI__.pollTelemetry();
+assert.equal(byId.get('m-pred').textContent, '—');
+assert.match(byId.get('diag-match').textContent, /未接电/);
 // Verify stale heartbeat detection in WebUI
 const staleStatus = JSON.parse(mockFs["/data/adb/modules/charge_pilot/runtime/status.json"]);
 staleStatus.ts = Math.floor(Date.now() / 1000) - 600;
@@ -410,12 +503,13 @@ assert.ok(byId.get("hdr-state-pill").className.includes("danger"), "stale heartb
 mockFs[runtime + "status.json"] = JSON.stringify({ ...paused, state: "sensor_missing", current_valid: true,
   ts: Math.floor(Date.now()/1000), wired_readback: 12000000 });
 await sandbox.__CP_UI__.pollTelemetry();
-for (const id of ["m-temp", "m-pred", "m-curr", "m-power", "m-soc", "m-scene", "m-target", "m-wall"]) {
+assert.equal(byId.get("charge-mark").hidden, true);
+for (const id of ["m-temp", "m-pred", "m-curr", "m-power", "m-voltage", "m-soc", "m-scene", "m-target", "m-wall"]) {
   assert.equal(byId.get(id).textContent, "—", id);
 }
 assert.equal(byId.get("btn-manual-charge").disabled, true);
 assert.equal(byId.get("session-open").disabled, true);
-assert.equal(byId.get("diag-values").children.at(-1).textContent, "电池采样不可用：—");
+assert.equal(pairText(byId.get("diag-values").children.at(-1)), "电池采样不可用：—");
 mockFs[runtime + "status.json"] = JSON.stringify({ ...paused, ts: Math.floor(Date.now()/1000) });
 await sandbox.__CP_UI__.pollTelemetry();
 assert.equal(byId.get("m-curr").textContent, paused.current_ma + " mA");

@@ -33,6 +33,9 @@ typedef struct {
     /* Set by profile resolver; zero-initialized callers retain legacy matching. */
     bool app_resolved;
     bool app_game_trigger;
+    bool app_is_game; /* a non-game app may also explicitly prefer bypass */
+    bool block_game_grace;
+    bool bypass_applied; /* previous HAL result, not just a request */
     bool app_allow_pseudo;
     bool app_managed;
     bool app_explicit_cc_skip;
@@ -51,15 +54,25 @@ typedef struct {
     bool want_charge_stop;  /* request charge pause/disable */
     int active_wall_deci_c; /* active thermal wall (0.1 degC) */
     pred_result_t pred;
+    int thermal_ceiling_ma; /* daily stepper input, not a final current request */
+    int thermal_step_ma;    /* actual step, independent of predictor signal */
+    int thermal_limit_ma;
     char reason[96];
     char profile_pkg[CP_MAX_PKG_LEN];
     char profile_category[64];
     bool profile_retained;
+    int game_grace_sec; /* remaining, 0 unless holding */
     bool session_active;
     int session_amp_ma, session_wall_deci, session_mode, session_bypass;
 } engine_decision_t;
 
 typedef struct {
+    int target_ma; /* zero = inactive; preserve the game's stricter protective ceiling */
+    double deadline_s; /* zero = still in foreground */
+} game_grace_t;
+
+typedef struct {
+    game_grace_t game_grace;
     cp_predictor_t predictor;
     bool hard_cutoff_active;
     bool manual_stop;

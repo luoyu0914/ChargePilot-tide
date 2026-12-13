@@ -429,6 +429,87 @@ static void test_game_current_transitions(void) {
     printf("PASS: game current cap composition, capability and exit\n");
 }
 
+static void test_game_bypass_grace(void) {
+    cp_config_t cfg;
+    config_init_defaults(&cfg);
+    cp_engine_t eng;
+    engine_init(&eng);
+    engine_input_t game = { .src = CHG_SRC_WIRED, .screen = SCREEN_INTERACTIVE,
+        .now_s = 100, .soc = 60, .temp_deci_c = 340, .fg_pkg = "com.example.game",
+        .app_resolved = true, .app_game_trigger = true, .app_is_game = true,
+        .hal_caps = HAL_CAP_TRUE_BYPASS | HAL_CAP_CHARGE_DISABLE | HAL_CAP_WIRED_CURR };
+    engine_input_t chat = game;
+    chat.app_game_trigger = chat.app_is_game = false;
+    chat.bypass_applied = true;
+    chat.fg_pkg = "com.example.chat";
+    chat.now_s = 103;
+    assert(!cfg.game_bypass_grace && engine_step(&eng, &cfg, &game).want_bypass);
+    assert(!engine_step(&eng, &cfg, &chat).want_bypass);
+    cfg.game_bypass_grace = 1;
+    assert(!engine_step(&eng, &cfg, &chat).want_bypass); /* cannot start from background */
+    assert(engine_step(&eng, &cfg, &game).want_bypass);
+    engine_decision_t d = engine_step(&eng, &cfg, &chat);
+    assert(d.game_grace_sec == 15 && d.want_bypass && !strcmp(d.reason, "game_bypass_grace"));
+    chat.fg_pkg = "com.example.mail";
+    chat.now_s = 117.999;
+    cfg.max_ma_screen_on = 1000;
+    d = engine_step(&eng, &cfg, &chat);
+    assert(d.game_grace_sec == 1 && d.target_ma == 1000);
+    chat.now_s = 118;
+    assert(!engine_step(&eng, &cfg, &chat).want_bypass);
+    cfg.max_ma_screen_on = 6000;
+    chat.now_s = 103;
+    cp_session_override_t off = CP_SESSION_OVERRIDE_EMPTY;
+    off.bypass = 0;
+    for (int i = 0; i < 13; i++) {
+        engine_init(&eng);
+        cp_config_t c = cfg;
+        assert(engine_step(&eng, &c, &game).want_bypass);
+        assert(engine_step(&eng, &c, &chat).game_grace_sec == 15);
+        engine_input_t x = chat;
+        x.now_s = 105;
+        switch (i) {
+            case 0: x.charge_request = CHARGE_STOP; break;
+            case 1: x.temp_deci_c = c.hard_cutoff_deci; break;
+            case 2: x.soc = 10; break;
+            case 3: x.src = CHG_SRC_NONE; break;
+            case 4: x.src = CHG_SRC_WIRELESS; break;
+            case 5: x.screen = SCREEN_IDLE; break;
+            case 6: x.session = &off; break;
+            case 7: x.bypass_applied = false; break;
+            case 8: c.game_bypass_grace = 0; break;
+            case 9: c.dry_run = 1; break;
+            case 10: x.block_game_grace = true; break;
+            case 11: c.soc_limit_enable = 1; c.soc_prefer_bypass = 0; x.soc = 90; break;
+            case 12: x.screen = SCREEN_UNKNOWN; break;
+        }
+        d = engine_step(&eng, &c, &x);
+        assert(!d.want_bypass && !d.game_grace_sec && !eng.game_grace.target_ma);
+        if (i == 0 || i == 1 || i == 11) assert(d.want_charge_stop);
+        if (i == 2) assert(d.state == ARB_BYPASS_DEFERRED_LOW_SOC);
+    }
+    engine_init(&eng);
+    game.app_is_game = false; /* explicit navigation bypass is not a game */
+    assert(engine_step(&eng, &cfg, &game).want_bypass);
+    assert(!engine_step(&eng, &cfg, &chat).want_bypass);
+    game.app_is_game = true;
+    game.hal_caps = HAL_CAP_PSEUDO_BYPASS | HAL_CAP_WIRED_CURR;
+    chat.hal_caps = game.hal_caps;
+    assert(!engine_step(&eng, &cfg, &game).want_bypass); /* no pseudo permission */
+    assert(!engine_step(&eng, &cfg, &chat).want_bypass);
+    game.app_allow_pseudo = true;
+    assert(engine_step(&eng, &cfg, &game).want_bypass);
+    assert(engine_step(&eng, &cfg, &chat).game_grace_sec == 15);
+    game.now_s = 117;
+    assert(engine_step(&eng, &cfg, &game).game_grace_sec == 0);
+    chat.now_s = 120;
+    assert(engine_step(&eng, &cfg, &chat).game_grace_sec == 15);
+    cfg.game_policy = GAME_POLICY_CURRENT;
+    assert(!engine_step(&eng, &cfg, &game).want_bypass);
+    assert(!engine_step(&eng, &cfg, &chat).want_bypass);
+    printf("PASS: opt-in game bypass grace, expiry, re-entry, permissions and safety cancellations\n");
+}
+
 static void test_config_hot_reload_and_hal_boundaries(void) {
     const char *base_tmp = getenv("TMPDIR");
     if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
@@ -456,9 +537,9 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     assert(cfg.game_policy == GAME_POLICY_BYPASS && cfg.game_max_ma == 2000);
     assert(!cfg.bypass_temp_enable && cfg.bypass_temp_on_deci == 420 && cfg.bypass_temp_off_deci == 390);
     write_str(conf_p, "BYPASS_TEMP_ENABLE=1\nBYPASS_TEMP_ON=415\nBYPASS_TEMP_OFF=385\n"
-                      "GAME_POLICY=current\nGAME_MAX_MA=1750\n");
+                      "GAME_POLICY=current\nGAME_MAX_MA=1750\nGAME_BYPASS_GRACE=1\n");
     assert(config_reload_if_changed(&cfg, conf_p, games_p, NULL) & 1);
-    assert(cfg.game_policy == GAME_POLICY_CURRENT && cfg.game_max_ma == 1750);
+    assert(cfg.game_policy == GAME_POLICY_CURRENT && cfg.game_max_ma == 1750 && cfg.game_bypass_grace);
     assert(cfg.bypass_temp_enable && cfg.bypass_temp_on_deci == 415 && cfg.bypass_temp_off_deci == 385);
     const char *invalid_bands[] = {
         "BYPASS_TEMP_ENABLE=1\nBYPASS_TEMP_OFF=420\n",
@@ -635,6 +716,7 @@ int main(void) {
     test_cc_and_thermal_wall_toggle();
     test_temp_bypass_transitions();
     test_game_current_transitions();
+    test_game_bypass_grace();
     test_config_hot_reload_and_hal_boundaries();
     test_scene_focus_parser_and_exec_timeout();
     return 0;

@@ -45,6 +45,7 @@ CC_MA=6000
 CC_BYPASS_THERMAL_WALL=0
 BYPASS_MANUAL=0
 BYPASS_AUTO_GAME=1
+GAME_BYPASS_GRACE=1
 BYPASS_LOW_SOC_GUARD=1
 BYPASS_MIN_SOC=20
 BYPASS_PSEUDO_MA=1200
@@ -92,6 +93,10 @@ grep -q '"state": "thermal"' "$STATUS" || { echo "FAIL: expected thermal state";
 # Exercise runtime-only session overrides without depending on the WebUI or
 # status fields beyond the standard control output.
 SESSION_REQUEST="$MODDIR/runtime/session.request"
+grep -Fq '"global_wired_ma": 12000' "$STATUS"
+grep -Fq '"hal_wired_max_ma": 22000' "$STATUS"
+grep -Fq '"limit_result": "ok"' "$STATUS"
+grep -Fq '"pred_horizon_s":' "$STATUS"
 WIRED_NODE="$SYSROOT/sys/devices/platform/soc/soc:mca_charger_thermal/wired_chg_curr"
 USB_ONLINE="$SYSROOT/sys/class/power_supply/usb/online"
 session_request() {
@@ -208,6 +213,12 @@ wait_for_profile_status '"profile_pkg": ""'
 echo idle > "$SYSROOT/mock_screen"
 wait_for_profile_status '"screen": "idle"'
 
+# Simulate a node disappearing after probe, without touching any real sysfs path.
+mv "$WIRED_NODE" "$WIRED_NODE.saved"; mkdir "$WIRED_NODE"
+wait_for_profile_status '"limit_result": "failed"'
+rmdir "$WIRED_NODE"; mv "$WIRED_NODE.saved" "$WIRED_NODE"
+wait_for_profile_status '"limit_result": "ok"'
+
 echo "=== [2/6] Simulate temperature rise above wall (44.8C) -> thermal clamping ==="
 echo "448" > "$SYSROOT/sys/class/power_supply/battery/temp"
 sleep 2
@@ -221,11 +232,48 @@ echo "interactive" > "$SYSROOT/mock_screen"
 echo "com.miHoYo.Yuanshen" > "$SYSROOT/mock_fg_pkg"
 sleep 2
 grep -q '"state": "bypass_active"' "$STATUS" || { echo "FAIL: game bypass did not activate"; cat "$STATUS"; exit 1; }
+grep -Fq '"bypass_result": "enable_ok"' "$STATUS"
+grep -Eq '\[POLICY\].*step=-[1-9]' "$MODDIR/runtime/daemon.log"
+if grep -Eq '\[POLICY\].*com\.' "$MODDIR/runtime/daemon.log"; then
+  echo "FAIL: policy event leaked package"; exit 1
+fi
 grep -q 'tx=41 val=1' "$SYSROOT/mock_micharge.log" || { echo "FAIL: IMiCharge bypass call missing"; exit 1; }
 [ "$(cat "$SYSROOT/sys/devices/platform/soc/soc:mca_charger_thermal/wired_chg_curr")" = "1200000" ] || {
   echo "FAIL: expected pseudo-bypass limit 1200000 uA"
   exit 1
 }
+
+# A short round trip must not produce even one off/on call. Switching
+# between non-game apps must not reset the real monotonic deadline.
+echo com.example.chat > "$SYSROOT/mock_fg_pkg"
+wait_for_profile_status '"reason": "game_bypass_grace"'
+grep -Fq '"applied_bypass": true' "$STATUS"
+grep -Fq '"profile_pkg": ""' "$STATUS"
+echo com.miHoYo.Yuanshen > "$SYSROOT/mock_fg_pkg"
+wait_for_profile_status '"reason": "game_bypass:'
+grep -Fq '"game_grace_sec": 0' "$STATUS"
+[ "$(grep -c 'tx=41' "$SYSROOT/mock_micharge.log")" -eq 1 ]
+echo com.example.chat > "$SYSROOT/mock_fg_pkg"
+wait_for_profile_status '"reason": "game_bypass_grace"'
+echo com.example.nav > "$SYSROOT/mock_fg_pkg"
+wait_for_profile_status '"profile_category": "read"'
+grep -Fq '"applied_bypass": true' "$STATUS"
+for i in $(seq 1 18); do
+  grep -Fq '"game_grace_sec": 0' "$STATUS" && break
+  sleep 1
+done
+grep -Fq '"applied_bypass": false' "$STATUS"
+grep -Fq '"target_ma": 2400' "$STATUS"
+[ "$(grep -c 'tx=41 val=0' "$SYSROOT/mock_micharge.log")" -eq 1 ]
+echo com.miHoYo.Yuanshen > "$SYSROOT/mock_fg_pkg"
+wait_for_profile_status '"reason": "game_bypass:'
+echo com.example.chat > "$SYSROOT/mock_fg_pkg"
+wait_for_profile_status '"reason": "game_bypass_grace"'
+sed -i 's/^GAME_BYPASS_GRACE=1/GAME_BYPASS_GRACE=0/' "$MODDIR/config.conf"
+wait_for_profile_status '"applied_bypass": false'
+echo com.miHoYo.Yuanshen > "$SYSROOT/mock_fg_pkg"
+wait_for_profile_status '"reason": "game_bypass:'
+echo "PASS: game bypass round trip, real 15s expiry, foreground policy restore and live opt-out"
 
 echo "=== [4/6] Hot-reload SOC_LIMIT_ENABLE=1 at SOC=85 -> SOC stop hold ==="
 sed -i 's/^SOC_LIMIT_ENABLE=0/SOC_LIMIT_ENABLE=1/' "$MODDIR/config.conf"
@@ -328,9 +376,11 @@ wait_status '"applied_bypass": false'
 rm "$BYPASS_NODE"; mkdir "$BYPASS_NODE"
 printf '425\n' > "$RO_SYS/sys/class/power_supply/battery/temp"
 wait_status '"state": "bypass_retry"'
+grep -Fq '"bypass_result": "enable_failed"' "$STATUS"
 grep -q '"applied_bypass": false' "$STATUS"
 rmdir "$BYPASS_NODE"; printf '0\n' > "$BYPASS_NODE"
 wait_status '"state": "temp_bypass"'
+grep -Fq '"bypass_result": "enable_ok"' "$STATUS"
 grep -q '"applied_bypass": true' "$STATUS"
 [ "$(cat "$BYPASS_NODE")" = 1 ]
 echo "PASS: closed-loop checks including sensor failure, bypass write failure and recovery"

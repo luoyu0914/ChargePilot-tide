@@ -107,6 +107,7 @@
       CC_BYPASS_THERMAL_WALL: "0",
       BYPASS_MANUAL: "0",
       BYPASS_AUTO_GAME: "1",
+      GAME_BYPASS_GRACE: "0",
       GAME_POLICY: "bypass",
       GAME_MAX_MA: "2000",
       BYPASS_TEMP_ENABLE: "0",
@@ -182,11 +183,13 @@
     for (var i = 0; i < lines.length; i++) {
       var cols = lines[i].split(",");
       if (cols.length < 7 || !/^\d+$/.test(cols[0])) continue;
+      if ([1, 5, 6].some(k => !cols[k].trim() || !Number.isFinite(Number(cols[k])))) continue;
+      const sample = k => cols[k]?.trim() && Number.isFinite(Number(cols[k])) ? Number(cols[k]) : null;
       rows.push({
-        ts: Number(cols[0]) || 0,
+        ts: Number(cols[0]), state: cols[7] || null, source: cols[8] || null,
         temp: Number(cols[1]) || 0,
-        pred: Number(cols[2]) || 0,
-        wall: Number(cols[3]) || 42,
+        pred: cols[8] === "none" ? null : sample(2),
+        wall: cols[8] === "none" ? null : sample(3),
         curr: cols[4] && Number.isFinite(Number(cols[4])) ? Number(cols[4]) : null,
         target: Number(cols[5]) || 0,
         soc: Number(cols[6]) || 0,
@@ -223,6 +226,18 @@
     $("lbl-soc-min").textContent = $("cfg-soc-min").value + " %";
     $("lbl-soc-hold").textContent = $("cfg-soc-hold").value + " 秒";
     $("lbl-night-ma").textContent = $("cfg-night-ma").value + " mA";
+    settingSummaries();
+  }
+
+  function settingSummaries() {
+    const val = key => $("cfg-" + key).value;
+    const enabled = key => $("cfg-" + key).checked;
+    $("summary-heat").textContent = "亮屏 " + formatDeci(val("wall-screen"));
+    $("summary-current").textContent = "有线 " + Number(val("max-wired")) / 1000 + " A";
+    $("summary-soc").textContent = enabled("soc-enable") ? val("soc-min") + "–" + val("soc-max") + "%" : "关闭";
+    $("summary-night").textContent = enabled("night-enable") ? val("night-start") + "–" + val("night-end") : "关闭";
+    $("summary-game").textContent = !enabled("bypass-auto") ? "关闭" : val("game-policy") === "current" ? "只限流" :
+      enabled("game-grace") ? "旁路 · 保持 15 秒" : "游戏旁路";
   }
 
   var globalMode = "thermal", globalBaseline = "", globalSaving = false;
@@ -233,6 +248,8 @@
     globalMode = mode === "cc" ? "cc" : "thermal";
     $("mode-btn-thermal").classList.toggle("active", globalMode === "thermal");
     $("mode-btn-cc").classList.toggle("active", globalMode === "cc");
+    $("mode-btn-thermal").setAttribute("aria-pressed", String(globalMode === "thermal"));
+    $("mode-btn-cc").setAttribute("aria-pressed", String(globalMode === "cc"));
   }
   function syncExact(key) { $("exact-"+key).value = String(Number($("cfg-"+key).value) / exactScales[key]); }
   function populateConfigUI(cfg) {
@@ -258,6 +275,7 @@
     $("cfg-cc-bypass-wall").checked = cfg.CC_BYPASS_THERMAL_WALL === "1";
 
     $("cfg-bypass-auto").checked = cfg.BYPASS_AUTO_GAME === "1";
+    $("cfg-game-grace").checked = cfg.GAME_BYPASS_GRACE === "1";
     $("cfg-bypass-temp-enable").checked = cfg.BYPASS_TEMP_ENABLE === "1";
     $("cfg-bypass-temp-on").value = cfg.BYPASS_TEMP_ON;
     $("cfg-bypass-temp-off").value = cfg.BYPASS_TEMP_OFF;
@@ -297,16 +315,194 @@
 
   }
 
+  const UI_VERSION = "1.1.0";
+  const signals = {hold: "保持", tighten_upper: "实温触发收紧", tighten_forecast: "预测触发收紧", relax_candidate: "可尝试回升"};
+  const outcomes = {enable_ok: "开启命令成功", disable_ok: "关闭命令成功", enable_failed: "开启失败", disable_failed: "关闭失败", none: "尚未调用"};
+  const currentResults = {idle: "未下发", observe: "仅观察", unsupported: "无可写节点", failed: "写入失败", ok: "已写入或回读一致"};
+  const ma = n => Number.isFinite(n) && n > 0 ? n + " mA" : "—";
+  const signed = n => (n > 0 ? "+" : "") + n;
+  const temp = n => Number.isFinite(n) ? n.toFixed(1) + " °C" : "—";
+  let appStats = {state: "waiting"};
+
+  function grid(id, pairs) {
+    const box = $(id);
+    box.textContent = "";
+    for (const [key, value] of pairs) {
+      const item = document.createElement("div");
+      item.className = "kv-item";
+      const name = document.createElement("span"), reading = document.createElement("span");
+      name.className = "kv-k"; name.textContent = key;
+      reading.className = "kv-v"; reading.textContent = value ?? "—";
+      item.appendChild(name); item.appendChild(reading);
+      box.appendChild(item);
+    }
+  }
+  function versions(s) {
+    const daemon = typeof s?.version === "string" ? s.version.replace(/^v/, "") : null;
+    return {webui: UI_VERSION, daemon, match: daemon ? daemon === UI_VERSION : null};
+  }
+  function renderVersions(s) {
+    const v = versions(s);
+    grid("diag-versions", [["WebUI", v.webui], ["守护进程", v.daemon || "未上报"],
+      ["版本核对", v.match == null ? "待确认" : v.match ? "一致" : "不一致"],
+      ["状态时间", s?.ts ? new Date(s.ts * 1000).toLocaleString("zh-CN", {hour12:false}) : "—"]]);
+    const warning = $("version-warning");
+    warning.classList.toggle("hidden", v.match !== false);
+    warning.textContent = v.match === false ? `WebUI ${v.webui} 与守护进程上报的 ${v.daemon} 不一致。请确认已重启设备，并重新打开模块页面。旧版缺失项显示为 —。` : "";
+  }
+  function renderApps(stats) {
+    appStats = stats;
+    $("app-count").textContent = stats.installed == null ? "" : `已安装 ${stats.installed} · 名称 ${stats.labels ?? "—"} · 云控匹配 ${stats.matched ?? "—"}`;
+    grid("diag-apps", [["已安装", stats.installed], ["已读取名称", stats.labels], ["当前云控分类", stats.categories],
+      ["云控应用（去重）", stats.active], ["本机命中云控", stats.matched], ["仅历史分类", stats.history]]);
+    $("diag-app-refresh").disabled = stats.state === "loading" || stats.state === "labels";
+    $("diag-app-state").textContent = ({waiting:"等待名单读取", loading:"正在读取名单…", labels:"正在解析名称，可先按包名搜索。",
+      error:"规则或名单读取失败，请重新读取。", packages_error:"安装名单不可用，请检查管理器授权。",
+      labels_error:"名称读取失败，仍可按包名搜索。", ready: stats.labels < stats.installed ? "部分名称缺失，可按包名搜索或重新读取。" : "已读取当前用户的名单。"})[stats.state];
+  }
+  function renderCharging(s, historical, missing, currentAvailable, watts) {
+    const h = s.hal || {}, wired = s.source === "wired", wireless = s.source === "wireless";
+    const active = !missing && (wired || wireless);
+    const node = wired ? h.wired_node : h.wireless_node;
+    const raw = wired ? s.wired_readback : s.wireless_readback;
+    const unit = wired ? h.wired_unit : h.wireless_unit;
+    const readback = active && node && Number.isFinite(raw) && raw >= 0 && (unit === "uA" || unit === "mA")
+      ? (unit === "uA" ? raw / 1000 : raw) + " mA" : "—";
+    const cfg = configReady ? state.config : {};
+    const userWired = s.global_wired_ma ?? Number(cfg.MAX_MA_WIRED);
+    const userWireless = s.global_wireless_ma ?? Number(cfg.MAX_MA_WIRELESS);
+    const channel = wired ? "有线" : "无线";
+    const user = wired ? userWired : userWireless;
+    const cap = wired ? s.hal_wired_max_ma : s.hal_wireless_max_ma;
+    const configured = active ? [[channel + "全局设置", ma(user)], [channel + "适配上限", ma(cap)],
+      ["应用继承后上限", ma(s.policy_max_ma)], ["本次临时上限", ma(s.session_active && s.session_amp_ma)]] :
+      [["有线全局设置", ma(userWired)], ["有线适配上限", ma(s.hal_wired_max_ma)],
+       ["无线全局设置", ma(userWireless)], ["无线适配上限", ma(s.hal_wireless_max_ma)]];
+    if (active && wired && s.screen === "interactive") configured.push(["亮屏全局", ma(s.global_screen_ma ?? Number(cfg.MAX_MA_SCREEN_ON))], ["亮屏继承后", ma(s.policy_screen_ma)]);
+    grid("diag-values", [...configured,
+      [s.effective_dry_run ? "计划上限" : "模块请求上限", active ? ma(s.target_ma) : "—"],
+      [historical ? "上次节点回读" : "节点回读", readback], ["限流接口", missing ? "—" : currentResults[s.limit_result]],
+      [missing ? "电池采样不可用" : historical ? "上次电池采样" : "电池实测", currentAvailable ? s.current_ma + " mA · " + watts + " W" : "—"]]);
+    $("diag-limit-note").textContent = missing ? "采样中断，等待恢复。" : !active ? "未接电源，暂不请求电流。" :
+      cap > 0 && user > cap ? `全局设置高于${channel}适配上限 ${ma(cap)}。适配上限不是实测硬件极限。` : "适配上限来自当前后端，不是实测硬件极限。";
+    const bypass = h.true_bypass ? "真旁路节点" : h.pseudo_bypass ? "模拟旁路（厂商接口）" : "无旁路接口";
+    const bool = value => value == null || missing ? "—" : value ? "是" : "否";
+    const executing = missing ? "—" : s.effective_dry_run ? "仅观察" : s.applied_bypass == null ? "—" : s.applied_bypass ? bypass :
+      s.want_bypass && !h.true_bypass && !h.pseudo_bypass ? "仅请求低流" : "未开启";
+    grid("diag-bypass", [["识别能力", bypass], ["策略请求旁路", bool(s.want_bypass)], ["守护记录", executing],
+      ["最近旁路命令", outcomes[s.bypass_result]], ["请求停充", bool(s.want_charge_stop)], ["停充命令已应用", bool(s.applied_stop)]]);
+    const trend = active && Number.isFinite(s.slope_c_min) ? signed(s.slope_c_min.toFixed(2)) + " °C/分" : "—";
+    const step = active && s.thermal_limit_ma > 0 && Number.isFinite(s.thermal_step_ma) ? signed(s.thermal_step_ma) + " mA" : "—";
+    grid("diag-thermal", [["电池温度", missing ? "—" : temp(s.temp_c)], ["温度趋势", trend],
+      [s.pred_horizon_s ? s.pred_horizon_s + " 秒预测" : "预测温度", active ? temp(s.pred_temp_c) : "—"],
+      ["预测信号", active ? signals[s.pred_signal] : "—"], ["当前温墙", active ? temp(s.active_wall_c) : "—"], ["硬保护", temp(s.hard_cutoff_c)],
+      ["温控输入上限", active ? ma(s.thermal_ceiling_ma) : "—"], ["温控器输出", active ? ma(s.thermal_limit_ma) : "—"], ["本轮步进", step]]);
+    $("diag-match").textContent = missing ? "等待采样恢复" : !active ? "未接电时不识别前台应用。" :
+      "前台：" + (s.fg_pkg || "未获取") + " · 匹配：" + $("ap-active").textContent;
+  }
+
+  function policyEvents(lines) {
+    const events = [];
+    for (const line of lines) {
+      const match = line.match(/^(\S+) \[(POLICY|INFO)\] (state=.+)$/);
+      if (!match || !Number.isFinite(Date.parse(match[1]))) continue;
+      const fields = Object.create(null);
+      for (const field of match[3].split(" ")) {
+        const [key, value] = field.split("=");
+        if (value) fields[key] = value;
+      }
+      const num = key => Number.isFinite(parseFloat(fields[key])) ? parseFloat(fields[key]) : null;
+      const active = ["wired", "wireless"].includes(fields.src);
+      events.push({at: match[1], state: fields.state, source: fields.src, reason: fields.reason?.split(":")[0],
+        mode: fields.mode, dry_run: fields.dry === "1", target_ma: active ? num("target") : null,
+        temp_c: fields.src === "unknown" ? null : num("temp"), pred_temp_c: active ? num("pred") : null,
+        slope_c_min: active ? num("slope") : null, wall_c: active && num("wall") != null ? num("wall") / 10 : null,
+        signal: fields.signal, step_ma: active ? num("step") : null, category: fields.category, profile_changed: fields.changed === "1",
+        session: fields.session, bypass_result: fields.bp, limit_result: fields.limit,
+        game_grace: fields.grace === "1",
+        want_bypass: fields.bypass == null ? null : fields.bypass === "1",
+        want_charge_stop: fields.stop == null ? null : fields.stop === "1",
+        retained: fields.retained == null ? null : fields.retained === "1", thermal_ceiling_ma: num("ceiling")});
+    }
+    return events.slice(-30);
+  }
+  function showEvents(lines) {
+    const events = policyEvents(lines);
+    const list = $("diag-events");
+    list.textContent = events.length ? "" : "暂无策略记录";
+    for (const e of events.reverse()) {
+      const li = document.createElement("li"), time = document.createElement("time");
+      const parts = [e.dry_run ? "仅观察" : "", stateLabelMap(e.state)[0], e.target_ma > 0 ? ma(e.target_ma) : "",
+        temp(e.temp_c), signals[e.signal], e.step_ma ? "温控步进 " + signed(e.step_ma) + " mA" : "",
+        e.game_grace ? "切出游戏 · 延迟退出旁路" : "",
+        e.profile_changed ? "应用规则切换" : "", e.category !== "-" && e.category,
+        e.session && e.session !== "-1,-1,-1,-1" ? "本次临时调整" : "", e.limit_result === "failed" ? "限流写入失败" : "",
+        e.bypass_result?.endsWith("failed") ? outcomes[e.bypass_result] : "", e.reason];
+      li.textContent = parts.filter(Boolean).join(" · ");
+      time.textContent = new Date(e.at).toLocaleString("zh-CN", {hour12:false});
+      li.appendChild(time); list.appendChild(li);
+    }
+  }
+
+  // Keep each bridge command below shell/Binder argument limits. Only publish a complete snapshot.
+  async function saveSnapshot(path, json) {
+    const data = toBase64(json);
+    if (data.length <= 48000) return writeFileAtomic(path, json);
+    const tmp = path + ".partial";
+    for (let pos = 0; pos < data.length; pos += 48000) {
+      const result = await execCmd(`printf '%s' '${data.slice(pos, pos + 48000)}' | base64 -d ${pos ? ">>" : ">"} '${tmp}'`);
+      if (result.errno) { await execCmd(`rm -f '${tmp}'`); return result; }
+    }
+    const result = await execCmd(`mv -f '${tmp}' '${path}'`);
+    if (result.errno) await execCmd(`rm -f '${tmp}'`);
+    return result;
+  }
+  async function exportDiagnostics() {
+    const button = $("btn-export-diag"), note = $("diag-export-state");
+    if (button.disabled) return;
+    button.disabled = true;
+    note.textContent = "正在读取采样与策略记录…";
+    const include = $("diag-include-app").checked;
+    try {
+      if (profiles && await profiles.ensureLoaded() && appStats.state === "labels") {
+        note.textContent = "正在等待名称统计，最长 5 秒…";
+        await Promise.race([profiles.waitForLabels(), new Promise(resolve => setTimeout(resolve, 5000))]);
+      }
+      await pollTelemetry();
+      const [log, history] = await Promise.all([execCmd("tail -n 100 '" + LOG_PATH + "' 2>/dev/null"), execCmd("tail -n 121 '" + HISTORY_PATH + "' 2>/dev/null")]);
+      const lines = log.errno ? [] : log.stdout.split(/\r?\n/).filter(Boolean);
+      const status = state.status ? {...state.status} : null;
+      if (status && !include) {
+        delete status.fg_pkg; delete status.profile_pkg;
+        if (status.reason) status.reason = status.reason.split(":")[0];
+      }
+      const rows = parseHistoryCsv(history.errno ? "" : history.stdout).map(r => ({ts: r.ts, temp_c: r.temp, pred_c: r.pred,
+        wall_c: r.wall, current_ma: r.curr, target_ma: r.target > 0 ? r.target : null, soc: r.soc, state: r.state, source: r.source,
+        power_mw: r.power == null ? null : Math.round(r.power * 1000)}));
+      const snapshot = {schema: 2, exported_at: new Date().toISOString(), versions: versions(status), status,
+        config: configReady ? Object.fromEntries(Object.keys(parseConfigText("")).map(k => [k, state.config[k]])) : null, apps: appStats, includes_current_app: include,
+        history: rows, policy_events: policyEvents(lines),
+        log_tail: lines.slice(-60).map(line => line.replace(/(reason=\S+?):\S+/g, "$1")),
+        unavailable: [!status && "status", !configReady && "config", history.errno && "history", log.errno && "log"].filter(Boolean)};
+      const path = "/sdcard/Download/charge_pilot_diag_" + Date.now() + ".json";
+      const result = await saveSnapshot(path, JSON.stringify(snapshot));
+      if (result.errno) throw Error(result.stderr || "写入失败");
+      note.textContent = `已导出 ${rows.length} 个采样点、${snapshot.policy_events.length} 条策略记录至 ${path}`;
+      $("diag-include-app").checked = false;
+    } catch (error) { note.textContent = "导出失败：" + error.message; }
+    finally { button.disabled = false; showToast(note.textContent); }
+  }
+
   function stateLabelMap(st) {
     var map = {
       unplugged: ["未插电", ""],
       hard_cutoff: ["硬红线保护", "danger"],
       manual_stop: ["已手动停充", "warn"],
-      soc_limit_bypass: ["上限旁路维持", "ok"],
+      soc_limit_bypass: ["上限维持策略", "ok"],
       soc_limit_stop: ["上限停充保持", "warn"],
-      bypass_active: ["旁路直供中", "ok"],
+      bypass_active: ["旁路策略中", "ok"],
       temp_bypass: ["温控旁路中", "ok"],
-      sensor_missing: ["测温失败（显示上次读数）", "warn"],
+      sensor_missing: ["采样中断", "warn"],
       stop_retry: ["停充未生效，等待重试", "danger"],
       resume_retry: ["恢复充电未生效，等待重试", "warn"],
       bypass_retry: ["旁路未生效，等待重试", "warn"],
@@ -327,29 +523,38 @@
     var s = state.status;
     var age = s ? Date.now() / 1000 - Number(s.ts) : NaN;
     var live = s && s.running && age >= 0 && age <= 60;
-    var action = live && s.state !== "sensor_missing" && !s.effective_dry_run && (s.source === "wired" || s.source === "wireless") && s.manual_charge_action;
+    var action = live && s.sample_valid !== false && s.state !== "sensor_missing" && !s.effective_dry_run && (s.source === "wired" || s.source === "wireless") && s.manual_charge_action;
     if (pendingCharge && (action !== pendingCharge.action || Date.now() > pendingCharge.until)) pendingCharge = null;
     var btn = $("btn-manual-charge");
     btn.disabled = !!pendingCharge || (action !== "start" && action !== "stop");
     btn.textContent = pendingCharge ? "等待执行…" : action === "start" ? "开始充电" : action === "stop" ? "停止充电" : "暂不可用";
     $("manual-charge-hint").textContent = !live ? "等待守护进程状态" : s.source === "none" ? "请先连接充电器" : s.effective_dry_run ? "试运行模式不控制硬件" : btn.disabled && !pendingCharge ? "当前保护状态或设备不支持手动切换" : "手动切换不会修改电量上下限";
+    $("manual-charge-hint").hidden = !live || !!pendingCharge || action === "start" || action === "stop" || s.effective_dry_run || s.state === "sensor_missing";
     return action;
   }
 
   function renderStatus(s) {
     if (!s) return;
-    $("ap-active").textContent = "当前匹配：" + (s.profile_pkg ? s.profile_pkg + (s.profile_category ? " · " + s.profile_category : "") +
-      (s.profile_retained ? "（锁屏保留）" : "") : "无");
-    $("hdr-device").textContent =
-      (s.device || "unknown") + " · " + ((s.hal && s.hal.backend) || "unknown") + " · v" + (s.version || "1.0.0");
+    const app = s.profile_pkg ? (profiles?.displayName(s.profile_pkg) || s.profile_pkg) : "全局默认";
+    const category = ({game:"游戏", image:"图像", read:"阅读"})[s.profile_category] || s.profile_category;
+    $("ap-active").textContent = app + (category ? " · " + category : "") + (s.profile_retained ? " · 锁屏保留" : "");
+    $("hdr-device").textContent = [s.device, s.version && "v" + s.version].filter(Boolean).join(" · ");
 
     var pill = $("hdr-state-pill");
     var stInfo = stateLabelMap(s.state);
+    if (s.state === "bypass_active") {
+      if (s.effective_dry_run) stInfo = ["计划旁路", ""];
+      else if (s.bypass_result === "enable_failed") stInfo = ["旁路命令失败", "warn"];
+      else if (s.game_grace_sec > 0 && s.applied_bypass) stInfo = [
+        (s.hal?.true_bypass ? "游戏旁路保持" : "游戏模拟旁路保持") + " · " + s.game_grace_sec + " 秒", "ok"];
+      else if (s.applied_bypass) stInfo = [s.hal?.true_bypass ? "旁路节点已开启" : "模拟旁路已请求", "ok"];
+      else if (s.hal && !s.hal.true_bypass && !s.hal.pseudo_bypass) stInfo = ["无旁路接口 · 低流策略", "warn"];
+    }
     var nowSec = Math.floor(Date.now() / 1000);
     var ageSec = (s.ts && Number(s.ts) > 1000000000) ? (nowSec - Number(s.ts)) : 0;
-    var stale = Boolean(s.running && (ageSec > 60 || ageSec < 0));
+    var stale = Boolean(s.running && (!Number.isFinite(s.ts) || s.ts <= 1000000000 || ageSec > 60 || ageSec < 0));
     var historical = stale || !s.running;
-    var sampleMissing = s.state === "sensor_missing";
+    var sampleMissing = s.state === "sensor_missing" || s.sample_valid === false;
     if (stale) {
       var mins = Math.max(1, Math.floor(ageSec / 60));
       pill.textContent = "心跳超时 (" + mins + "分钟前)";
@@ -358,8 +563,8 @@
       pill.textContent = "守护未运行";
       pill.className = "status-pill danger";
     } else {
-      pill.textContent = stInfo[0];
-      pill.className = "status-pill " + stInfo[1];
+      pill.textContent = s.effective_dry_run ? "仅观察" : stInfo[0];
+      pill.className = "status-pill " + (s.effective_dry_run ? "warn" : stInfo[1]);
     }
 
     var banner = $("dry-run-banner");
@@ -378,38 +583,44 @@
 
     $("m-temp").textContent = !sampleMissing && Number.isFinite(s.temp_c) ? s.temp_c.toFixed(1) + " °C" : "—";
     $("m-pred").textContent =
-      sampleMissing ? "—" : "预测: " + Number(s.pred_temp_c || 0).toFixed(1) + "°C (" + Number(s.slope_c_min || 0).toFixed(2) + "°C/分)";
+      sampleMissing || s.source === "none" || !Number.isFinite(s.pred_temp_c) ? "—" : "预测: " + temp(s.pred_temp_c) + (Number.isFinite(s.slope_c_min) ? " (" + s.slope_c_min.toFixed(2) + "°C/分)" : "");
     var currentAvailable = !sampleMissing && s.current_valid !== false && Number.isFinite(s.current_ma);
     $("m-curr").textContent = currentAvailable ? s.current_ma + " mA" : "—";
     var v = s.voltage_mv ? (s.voltage_mv / 1000).toFixed(2) : "--";
     var w = currentAvailable && s.voltage_mv > 0 && Number.isFinite(s.power_mw) ? (s.power_mw / 1000).toFixed(1) : "--";
-    $("m-power").textContent = sampleMissing ? "—" : v + " V · " + w + " W";
+    $("m-voltage").textContent = sampleMissing || v === "--" ? "—" : v + " V";
+    $("m-power").textContent = w === "--" ? "—" : w + " W";
     $("m-target").textContent = !sampleMissing && s.target_ma >= 0 ? s.target_ma + " mA" : "—";
-    $("m-target-label").textContent = historical ? "上次上限 / 温墙" : s.effective_dry_run ? "计划上限 / 温墙" : "请求上限 / 温墙";
-    $("m-wall").textContent = sampleMissing ? "—" : "策略温墙: " + Number(s.active_wall_c || 0).toFixed(1) + " °C";
-    $("m-soc").textContent = !sampleMissing && s.soc != null ? s.soc + " %" : "—";
-    $("m-scene").textContent = sampleMissing ? "—" : (s.protocol || s.source || "--") + " · " + (s.screen || "--");
-    $("overview-state").textContent = sampleMissing ? "采样中断 · 暂无实时读数" : historical ? "状态未更新 · 历史读数" : s.effective_dry_run ? "仅观察 · 未控制充电" : stInfo[0];
-    $("m-reason").textContent = (s.profile_pkg ? s.profile_pkg + (s.profile_category ? " · " + s.profile_category : "") : "全局默认") + (s.session_active ? " · 本次临时调整" : "");
-    $("overview-reason").textContent = (stInfo[0] + (s.reason ? " · " + s.reason : ""));
+    $("m-target-label").textContent = historical ? "上次上限" : s.effective_dry_run ? "计划上限" : "请求上限";
+    $("m-wall").textContent = sampleMissing || !s.active_wall_c ? "—" : temp(s.active_wall_c);
+    const hasSoc = !sampleMissing && Number.isFinite(s.soc) && s.soc >= 0 && s.soc <= 100;
+    $("m-soc").textContent = hasSoc ? s.soc : "—";
+    $("m-soc").setAttribute("data-unit", hasSoc ? "%" : "");
+    $("m-soc").setAttribute("aria-label", hasSoc ? "电量 " + s.soc + "%" : "电量未知");
+    $("charge-mark").hidden = !hasSoc || historical || !currentAvailable || s.current_ma <= 0 || s.source === "none";
+    const channel = ({wired:"有线", wireless:"无线", none:"未连接电源"})[s.source] || "电源未知";
+    const scene = ({interactive:"亮屏", idle:"息屏"})[s.screen];
+    const protocol = s.source !== "none" && !["Unknown", "None", "Wireless"].includes(s.protocol) && s.protocol?.replace(/_/g, " ");
+    $("m-scene").textContent = sampleMissing ? "—" : historical ? "历史读数" : [channel, protocol, scene].filter(Boolean).join(" · ");
+    const mode = s.mode === "cc" ? "恒流模式" : s.mode === "thermal" ? "动态温控" : "";
+    $("overview-state").textContent = sampleMissing ? "采样中断 · 暂无实时读数" : historical ? "状态未更新 · 历史读数" : s.effective_dry_run ? "仅观察 · 未控制充电" :
+      [mode, category, s.profile_retained && "锁屏保留", s.session_active && "本次临时调整"].filter(Boolean).join(" · ") || stInfo[0];
+    $("m-reason").textContent = app;
+    $("current-rule").setAttribute("aria-label", "查看当前规则：" + app);
+    $("overview-reason").textContent = s.game_grace_sec > 0 && !historical && !sampleMissing
+      ? "切回游戏可继续旁路，到时恢复当前策略" : !historical && !sampleMissing && s.limit_result === "failed" ? "限流写入失败，请查看诊断" : "";
     $("session-open").disabled = !sessionReady(s);
-    $("session-status").textContent = sampleMissing ? "等待电池采样恢复" : historical ? "等待守护进程更新" : s.effective_dry_run ? "仅观察，临时调整不可用" : s.session_active ? "临时调整已保存于本次充电会话" : !sessionReady(s) ? "需连接受支持的电源并启用充电控制" : "当前跟随策略";
-    var hs = s.hal || {}, wired = s.source === "wired", node = wired ? hs.wired_node : hs.wireless_node;
-    var readback = wired ? s.wired_readback : s.wireless_readback;
-    $("diag-reason").textContent = (historical ? "历史状态 · " : s.effective_dry_run ? "仅观察 · " : "") + stInfo[0] + " · " + (s.reason || "原因未确定");
-    var diag = $("diag-values"); diag.textContent = "";
-    [[s.effective_dry_run ? "计划上限" : "模块请求上限", !sampleMissing && s.target_ma >= 0 ? s.target_ma + " mA" : "—"],
-      [historical ? "上次节点回读" : "节点回读", !sampleMissing && node && (wired || s.source === "wireless") && Number.isFinite(readback) && readback >= 0 ? readback + " " + (wired ? hs.wired_unit : hs.wireless_unit) : "—"],
-      [sampleMissing ? "电池采样不可用" : historical ? "上次电池采样" : "电池实测", !currentAvailable ? "—" : s.current_ma + " mA · " + w + " W"]].forEach(function (pair) {
-        var d = document.createElement("div"); d.className = "kv-item"; d.textContent = pair.join("："); diag.appendChild(d);
-      });
-
+    $("session-status").textContent = "当前接口不支持临时调整";
+    $("session-status").hidden = sessionReady(s) || s.source === "none" || historical || sampleMissing || s.effective_dry_run;
+    renderCharging(s, historical, sampleMissing, currentAvailable, w);
+    $("diag-reason").textContent = (historical ? "历史状态 · " : s.effective_dry_run ? "仅观察 · " : "") + stInfo[0] + " · " + (s.device || "设备未知");
+    $("diag-code").textContent = "决策原因：" + (s.reason || "未上报");
     if (s.hal) {
       var bpBadge = $("badge-bypass-cap");
       if (s.hal.true_bypass) {
-        bpBadge.textContent = "支持真旁路";
+        bpBadge.textContent = "真旁路节点";
         bpBadge.className = "badge ok";
-        $("quick-bypass-hint").textContent = "真旁路直供可用（有线）";
+        $("quick-bypass-hint").textContent = "识别到有线真旁路节点";
       } else if (s.hal.pseudo_bypass) {
         bpBadge.textContent = "厂商/伪旁路";
         bpBadge.className = "badge warn";
@@ -431,7 +642,7 @@
       ["设备型号", s.model || "--"],
       ["命中后端", hal.backend || "--"],
       ["使用 Profile", hal.profile || "自动探测"],
-      ["守护进程 PID", s.running ? String(s.pid) : "未运行"],
+      ["守护进程 PID", s.running ? String(s.pid ?? "—") : "未运行"],
       ["能力掩码", "0x" + Number(hal.caps_mask || 0).toString(16)]
     ];
     kv.innerHTML = "";
@@ -449,7 +660,7 @@
     var caps = [
       ["有线连续限流", hal.wired_curr, hal.wired_node ? hal.wired_node + " (" + hal.wired_unit + ")" : "未发现"],
       ["无线连续限流", hal.wireless_curr, hal.wireless_node ? hal.wireless_node + " (" + hal.wireless_unit + ")" : "未发现"],
-      ["真旁路直供", hal.true_bypass, hal.bypass_node || "未发现"],
+      ["真旁路节点", hal.true_bypass, hal.bypass_node || "未发现"],
       ["厂商 / 伪旁路", hal.pseudo_bypass, hal.micharge_bypass ? "IMiCharge HAL + 限流" : "未发现"],
       ["独立停充开关", hal.charge_disable, hal.micharge_stop ? "IMiCharge HAL" : (hal.stop_node || "未发现")],
       ["输入挂起 (非旁路)", hal.input_suspend, hal.input_suspend ? (hal.stop_node || "仅用于停充回退") : "未使用"]
@@ -491,7 +702,7 @@
       var markup='<text x="5" y="12">'+left+'</text><text x="355" y="12" text-anchor="end">'+right+'</text>';
       for(var i=0;i<=4;i++){
         var val=min+(max-min)*i/4, py=y(val);
-        markup+='<path d="M38 '+py+'H320" stroke="var(--border)"/><text x="33" y="'+(py+3)+'" text-anchor="end">'+Number(val.toFixed(1))+'</text>';
+        markup+='<path d="M38 '+py+'H320" stroke="var(--border)" stroke-dasharray="3 3"/><text x="33" y="'+(py+3)+'" text-anchor="end">'+Number(val.toFixed(1))+'</text>';
         if(imax) markup+='<text x="325" y="'+(py+3)+'">'+Number((i*imax/4).toFixed(1))+'</text>';
       }
       if(min<0&&max>0) markup+='<path d="M38 '+y(0)+'H320" stroke="var(--muted)" stroke-dasharray="3 3"/>';
@@ -501,12 +712,12 @@
         markup+='<path d="'+path+'" fill="none" stroke="'+line[1]+'" stroke-width="2"/>';
       });node.innerHTML=markup;
     }
-    var lo=Math.min(30,...rows.map(r=>Math.min(r.temp,r.pred))),hi=Math.max(42,...rows.map(r=>Math.max(r.temp,r.pred,r.wall))), imax=Math.max(2,...rows.map(r=>Math.abs(r.curr)/1000));
-    draw(svg,'°C','A',lo,hi,imax,[[r=>r.temp,'#ef4444'],[r=>r.pred,'#ac71d2'],[r=>r.curr === null ? null : lo+Math.abs(r.curr)/1000/imax*(hi-lo),'#3b82f6'],[r=>r.wall,'#d97706']]);
+    var lo=Math.min(30,...rows.map(r=>Math.min(r.temp,r.pred ?? r.temp))),hi=Math.max(42,...rows.map(r=>Math.max(r.temp,r.pred ?? r.temp,r.wall ?? r.temp))), imax=Math.max(2,...rows.map(r=>Math.abs(r.curr)/1000));
+    draw(svg,'°C','A',lo,hi,imax,[[r=>r.temp,'var(--temp)'],[r=>r.pred,'var(--pred)'],[r=>r.curr === null ? null : lo+Math.abs(r.curr)/1000/imax*(hi-lo),'var(--curr)'],[r=>r.wall,'var(--wall)']]);
     var power=$("power-svg"), watts=rows.map(r=>r.power).filter(Number.isFinite);
     if (watts.length < 2) power.innerHTML='<text x="180" y="88" text-anchor="middle">等待新版本功率样本</text>';
-    else draw(power,'W','',Math.min(-5,...watts),Math.max(10,...watts),0,[[r=>r.power,'#159882']]);
-    $("chart-meta").textContent="最近 5 分钟窗口 · " + rows.length + " 点（相对最新采样）";
+    else draw(power,'W','',Math.min(-5,...watts),Math.max(10,...watts),0,[[r=>r.power,'var(--power)']]);
+    $("chart-meta").textContent="最近 5 分钟 · " + rows.length + " 个采样点 · 截至 " + new Date(now * 1000).toLocaleTimeString("zh-CN", {hour12:false});
   }
 
   var configQueue = Promise.resolve(), configReady = false, configLoading = null;
@@ -522,6 +733,8 @@
       var proposed = Object.assign({}, state.config, patch);
       if (patch.BYPASS_TEMP_ON !== undefined && proposed.BYPASS_TEMP_ENABLE === "1" &&
           !(Number(proposed.BYPASS_TEMP_OFF) < Number(proposed.BYPASS_TEMP_ON) && Number(proposed.BYPASS_TEMP_ON) < Number(proposed.HARD_CUTOFF_TEMP))) {
+        $("group-bypass").open = true;
+        $("exact-bypass-temp-on").focus();
         return {errno: 1, stderr: "旁路开启温度须高于退出温度，且低于硬高温红线"};
       }
       var res = await writeFileAtomic(CONF_PATH, serializeConfig(proposed));
@@ -588,17 +801,32 @@
         pill.textContent = "守护未运行";
         pill.className = "status-pill danger";
       }
+      renderVersions(state.status);
       if (!state.status) {
+        $("hdr-state-pill").textContent = "暂无状态";
+        $("hdr-state-pill").className = "status-pill warn";
+        $("hdr-device").textContent = "v" + UI_VERSION;
+        $("m-soc").setAttribute("data-unit", "");
+        $("m-soc").setAttribute("aria-label", "电量未知");
+        $("charge-mark").hidden = true;
+        $("ap-active").textContent = "等待状态更新";
+        $("badge-bypass-cap").className = "badge";
+        $("badge-bypass-cap").textContent = "未确认";
+        $("quick-bypass-hint").textContent = "等待硬件能力信息";
+        $("dry-run-banner").classList.add("hidden");
         $("overview-state").textContent = "未收到守护进程状态";
         $("overview-reason").textContent = "";
-        $("m-reason").textContent = "";
+        $("m-reason").textContent = "当前策略";
         $("current-rule").disabled = true;
-        $("session-status").textContent = "等待守护进程更新";
+        $("current-rule").setAttribute("aria-label", "等待当前规则");
+        $("session-status").hidden = false;
+        $("session-status").textContent = "请在模块管理器中打开，确认模块已启用";
         $("diag-reason").textContent = "暂无状态数据";
-        ["diag-values","diag-device-kv","diag-cap-tbody"].forEach(function (id) { $(id).textContent = ""; });
-        ["m-temp","m-pred","m-curr","m-power","m-target","m-wall","m-soc","m-scene"].forEach(function (id) { $(id).textContent = "—"; });
+        ["diag-code","diag-values","diag-device-kv","diag-cap-tbody","diag-bypass","diag-thermal","diag-match","diag-limit-note"].forEach(function (id) { $(id).textContent = ""; });
+        ["m-temp","m-pred","m-curr","m-power","m-voltage","m-target","m-wall","m-soc","m-scene"].forEach(function (id) { $(id).textContent = "—"; });
       } else $("current-rule").disabled = false;
       updateChargeButton();
+      if (currentTab === "tab-diag" && Date.now() - lastLogRefresh > 10000) refreshLog();
       if (results[1] && currentTab === "tab-home" && !document.hidden) {
         var text = results[1].stdout || "";
         if (text !== lastChartText) {
@@ -611,9 +839,12 @@
     return pollPending;
   }
 
+  var lastLogRefresh = 0;
   function refreshLog() {
+    lastLogRefresh = Date.now();
     return execCmd("tail -n 80 '" + LOG_PATH + "' 2>/dev/null").then(function (res) {
       $("diag-log-box").textContent = res.stdout || "暂无日志记录";
+      showEvents((res.stdout || "").split(/\r?\n/));
     });
   }
 
@@ -636,11 +867,14 @@
       if (currentTab === "tab-diag") { $("override-details").open = false; populateOverride(state.config); }
       currentTab = target;
       document.querySelectorAll(".tab-btn").forEach(function (b) {
-        var t = b.getAttribute("data-tab"); b.classList.toggle("active", t === target || (t === "tab-scenes" && target === "tab-thermal"));
+        const t = b.getAttribute("data-tab"), active = t === target || (t === "tab-scenes" && target === "tab-thermal");
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
       });
       document.querySelectorAll(".tab-panel").forEach(function (p) { p.classList.toggle("active", p.id === target); });
+      window.scrollTo?.(0, 0);
       if (target === "tab-home") pollTelemetry();
-      if (target === "tab-diag") refreshLog();
+      if (target === "tab-diag") { refreshLog(); if (profiles) void profiles.ensureLoaded(); }
       if (target === "tab-scenes" && profiles) await profiles.ensureLoaded();
       return true;
     } finally { navigating = false; }
@@ -662,7 +896,7 @@
   function sessionReady(s) {
     var age = s && Math.floor(Date.now() / 1000) - Number(s.ts);
     var h = s && s.hal || {};
-    return s && s.running && age >= 0 && age <= 60 && !s.effective_dry_run && s.state !== "sensor_missing" &&
+    return s && s.running && age >= 0 && age <= 60 && s.sample_valid !== false && !s.effective_dry_run && s.state !== "sensor_missing" &&
       (s.source === "wired" ? h.wired_curr || h.true_bypass : s.source === "wireless" && h.wireless_curr);
   }
   function openSession() {
@@ -707,6 +941,7 @@
         CHARGE_MODE: globalMode,
         BYPASS_MANUAL: $("quick-bypass-manual").checked ? "1" : "0",
         BYPASS_AUTO_GAME: $("cfg-bypass-auto").checked ? "1" : "0",
+        GAME_BYPASS_GRACE: $("cfg-game-grace").checked ? "1" : "0",
         GAME_POLICY: $("cfg-game-policy").value,
         GAME_MAX_MA: $("cfg-game-max-ma").value,
         BYPASS_TEMP_ENABLE: $("cfg-bypass-temp-enable").checked ? "1" : "0",
@@ -736,9 +971,14 @@
   async function saveGlobal() {
     if (globalSaving) return false;
     if (!configReady) { showToast(CONFIG_NOT_READY); return false; }
-    if (!exactIsValid()) { showToast("请检查温度或电流的精确输入"); return false; }
+    if (!exactIsValid()) {
+      const key = Object.keys(exactScales).find(k => (k !== "wall-wls" || $("cfg-wall-wls-en").checked) && !validExact($("exact-" + k)));
+      const input = $("exact-" + key), group = input.closest?.("details");
+      if (group) group.open = true;
+      input.focus(); showToast("请检查温度或电流的精确输入"); return false;
+    }
     var patch = globalPatch();
-    if (Number(patch.SOC_MIN) >= Number(patch.SOC_MAX)) { showToast("复充下限必须低于停充上限"); return false; }
+    if (Number(patch.SOC_MIN) >= Number(patch.SOC_MAX)) { $("group-soc").open = true; $("cfg-soc-min").focus(); showToast("复充下限必须低于停充上限"); return false; }
     globalSaving = true;
     $("btn-save-scenes").disabled = true;
     try {
@@ -763,6 +1003,21 @@
     requestReprobe();
   }
   function bindEvents() {
+    $("tab-thermal").addEventListener("change", settingSummaries);
+    for (const kind of ["temp", "power"]) {
+      $("plot-" + kind).addEventListener("click", function () {
+        for (const key of ["temp", "power"]) {
+          $(key + "-panel").hidden = key !== kind;
+          $("plot-" + key).classList.toggle("active", key === kind);
+          $("plot-" + key).setAttribute("aria-pressed", String(key === kind));
+        }
+      });
+    }
+    $("export-open").addEventListener("click", function () {
+      $("diag-include-app").checked = false;
+      $("export-sheet").showModal();
+    });
+    $("export-cancel").addEventListener("click", function () { $("export-sheet").close(); });
     document.querySelectorAll(".tab-btn").forEach(function (btn) { btn.addEventListener("click", function () { navigate(btn.getAttribute("data-tab")); }); });
     $("global-back").addEventListener("click", function () { navigate("tab-scenes"); });
     $("current-rule").addEventListener("click", async function () {
@@ -861,20 +1116,11 @@
     $("btn-refresh-log").addEventListener("click", refreshLog);
 
     $("btn-export-diag").addEventListener("click", function () {
-      var ts = Math.floor(Date.now() / 1000);
-      var outPath = "/sdcard/Download/charge_pilot_diag_" + ts + ".json";
-      execCmd("tail -n 60 '" + LOG_PATH + "' 2>/dev/null").then(function (logRes) {
-        var snapshot = JSON.stringify({
-          exported_at: new Date().toISOString(),
-          status: state.status,
-          config: configReady ? state.config : null,
-          games: state.games,
-          log_tail: String((logRes && logRes.stdout) || "").split(/\r?\n/).filter(Boolean)
-        }, null, 2);
-        return writeFileAtomic(outPath, snapshot);
-      }).then(function (res) {
-        showToast(res.errno === 0 ? "诊断快照已导出至 " + outPath : "导出失败: " + res.stderr);
-      });
+      $("export-sheet").close();
+      exportDiagnostics();
+    });
+    $("diag-app-refresh").addEventListener("click", async function () {
+      if (profiles) await profiles.load(true);
     });
   }
 
@@ -892,8 +1138,11 @@
 
   function boot() {
     bindEvents();
+    renderChart([]);
+    renderApps(appStats);
+    renderVersions(null);
     if (window.ChargePilotProfiles) {
-      profiles = window.ChargePilotProfiles.mount({ moddir: MODDIR, exec: execCmd, encode: toBase64, parseConfig: parseConfigText, onGlobal: function () { navigate("tab-thermal"); } });
+      profiles = window.ChargePilotProfiles.mount({ moddir: MODDIR, exec: execCmd, encode: toBase64, parseConfig: parseConfigText, onStats: renderApps, onGlobal: function () { navigate("tab-thermal"); } });
     }
     loadInitialConfig().then(function () {
       return pollTelemetry();

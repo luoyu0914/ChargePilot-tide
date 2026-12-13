@@ -143,7 +143,7 @@
         "else [ ! -s " + oldFile + " ] || exit 73; fi; mv -f " + newFile + " " + target + ") 9<" + q(path.slice(0, path.lastIndexOf("/"))));
     } finally { await exec("rm -f " + oldFile + " " + newFile + "; rmdir " + q(dir)); }
   }
-  function mount({moddir, exec, encode, parseConfig, onGlobal, onStatus}) {
+  function mount({moddir, exec, encode, parseConfig, onGlobal, onStatus, onStats}) {
     const id = key => document.getElementById("ap-" + key);
     const panel = id("panel"), host = id("controls"), refresh = id("refresh"), statusNode = id("status");
     function el(tag, text, className, key) {
@@ -152,6 +152,12 @@
       if (className) node.className = className;
       if (key) node.id = "ap-" + key;
       return node;
+    }
+    function icon(name) {
+      const container = el("span", undefined, "icon-wrap");
+      // Only literal icon names from the navigation definitions below.
+      container.innerHTML = `<svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-${name}"/></svg>`;
+      return container;
     }
     function button(text, click, key, style = "ghost") {
       const node = el("button", text, "btn-" + style, key);
@@ -168,9 +174,28 @@
     let cfg, src, doc, raw, installed, fresh, cats, loading, list, menu, filters, heading, actionStatus;
     let labels = new Map(), labelsGeneration = 0, nameStatus = "";
     let page = "menu", detail, busy = false, ready = false, query = "", all = false, limit = 100;
+    let stats = {state: "waiting"}, labelsPending;
+    function report(next) {
+      stats = next;
+      if (onStats) onStats(stats);
+    }
+    function counts() {
+      const groups = new Set();
+      let active = 0, history = 0, matched = 0;
+      for (const [pkg, item] of src) {
+        let current = false;
+        for (const [cat, flag] of item.cloud) {
+          if (flag === "active") { groups.add(cat); current = true; }
+        }
+        if (current) { active++; if (installed?.has(pkg)) matched++; }
+        else if (item.cloud.size) history++;
+      }
+      return {categories: groups.size, active, history, matched: installed ? matched : null,
+              installed: installed?.size ?? null, labels: null, rules: doc.app.size};
+    }
     let orderDraft = "", savePending, updateDetail, configRevision = 0;
     function status(text) {
-      statusNode.textContent = text;
+      statusNode.textContent = text === "名单已读取" ? "" : text;
       if (actionStatus) actionStatus.textContent = text;
       if (onStatus) onStatus(text);
     }
@@ -225,6 +250,7 @@
         if (tab > 0 && installed.has(pkg) && name && name.length <= 160 && !/[\x00-\x1f\x7f]/.test(name)) found.set(pkg, name);
       }
       labels = found;
+      report({...stats, state: rows ? "ready" : "labels_error", labels: rows ? labels.size : null});
       nameStatus = "已安装 " + installed.size + " 个应用，已读取 " + labels.size + " 个名称。" +
         (labels.size < installed.size ? "无法获取名称的条目可按包名搜索。" : "");
       if (page === "menu" || page === "apps") drawList();
@@ -238,7 +264,7 @@
       return loading || (ready ? Promise.resolve(true) : load());
     }
     function read(refreshNames) {
-      lock(true); status("正在读取…");
+      lock(true); status("正在读取…"); report({state: "loading"});
       const generation = ++labelsGeneration, revision = configRevision;
       loading = Promise.resolve().then(async () => {
         try {
@@ -258,9 +284,11 @@
           if (!installed) all = true;
           ready = true; page = "menu"; detail = null;
           render(); status(installed ? "名单已读取" : "读取已安装应用失败；已显示全部名单，可重试");
-          void readLabels(generation, refreshNames);
+          report({...counts(), state: installed ? "labels" : "packages_error"});
+          labelsPending = readLabels(generation, refreshNames);
           return true;
         } catch (err) {
+          report({state: "error"});
           ready = false; page = "menu"; detail = null; actionStatus = null;
           savePending = updateDetail = null; host.replaceChildren();
           status("无法加载，未修改任何文件。" + err.message);
@@ -279,6 +307,7 @@
     function drawList() {
       const q = query.trim().toLowerCase(), searching = q.length > 0;
       if (menu) menu.hidden = searching;
+      id("info").hidden = page !== "menu" || searching;
       filters.hidden = page === "menu" && !searching;
       list.replaceChildren();
       if (filters.hidden) return;
@@ -317,28 +346,33 @@
     }
     function appDirectory() {
       const search = el("input", undefined, undefined, "search");
-      search.type = "text"; search.setAttribute("inputmode", "search"); search.value = query; search.placeholder = "搜索应用名或包名";
+      search.type = "search"; search.setAttribute("inputmode", "search"); search.value = query; search.placeholder = "搜索应用名或包名";
       search.oninput = () => { query = search.value; limit = 100; drawList(); };
-      host.append(label("search", "查找应用"), search);
+      const searchBox = el("label", undefined, "ap-search");
+      search.setAttribute("aria-label", "搜索应用名或包名");
+      searchBox.append(icon("search"), search);
+      host.append(searchBox);
       if (page === "menu") {
         menu = el("section", undefined, "ap-menu");
         const entries = [
-          ["global", "全局默认", "温墙、电流、电量与夜间限流", () => onGlobal ? onGlobal() : status("请在全局设置中修改默认参数。")],
-          ["groups", "分类模板", "按场景设置默认参数", () => go("groups")],
-          ["apps", "应用规则", "查看分类与逐项覆盖", () => go("apps")]
+          ["global", "全局默认", "充电模式、温控、旁路与游戏策略", () => onGlobal ? onGlobal() : status("请在全局设置中修改默认参数。")],
+          ["groups", "分类模板", "按游戏、阅读等场景统一设置", () => go("groups")],
+          ["apps", "应用规则", "给单个应用单独设置参数", () => go("apps")]
         ];
         for (const [key, title, desc, action] of entries) {
-          const entry = button(undefined, action, key, "secondary");
-          entry.className += " ap-menu-item";
-          entry.setAttribute("style", "width:100%;text-align:start");
-          entry.append(el("strong", title), el("br"), el("small", desc, "q-sub"));
+          const entry = button(undefined, action, key);
+          entry.className = "ap-menu-item";
+          const tile = el("span", undefined, "tile"), copy = el("span");
+          tile.append(icon(({global: "controls", groups: "layers", apps: "grid"})[key]));
+          copy.append(el("strong", title), el("small", desc));
+          entry.append(tile, copy, icon("arrow"));
           const row = el("p"); row.append(entry); menu.append(row);
         }
         host.append(menu);
       }
-      filters = el("section");
+      filters = el("section", undefined, "ap-filters");
       const allBox = el("input", undefined, undefined, "all"); allBox.type = "checkbox"; allBox.checked = all; allBox.disabled = !installed;
-      const allLabel = el("label"); allLabel.append(allBox, el("span", " 全部名单（含未安装）；取消勾选仅看已安装"));
+      const allLabel = el("label"); allLabel.append(allBox, el("span", " 显示全部名单（含未安装）"));
       allBox.onchange = () => {all = allBox.checked; limit = 100; drawList();};
       list = el("div", undefined, undefined, "list"); list.setAttribute("aria-label", "应用名单");
       filters.append(allLabel, list); host.append(filters);
@@ -346,11 +380,13 @@
       drawList();
     }
     function groupDirectory() {
+      const groups = el("section", undefined, "ap-groups");
+      host.append(groups);
       for (const cat of cats) {
         const row = el("div", undefined, "ap-row"), count = Object.keys(doc.category.get(cat) || {}).length;
         row.append(el("strong", catLabel(cat)), el("span", count ? count + " 项覆盖" : "继承全局", "q-sub"),
           button("编辑模板", () => open("category", cat), "group-" + cat));
-        host.append(row);
+        groups.append(row);
       }
       manual("category");
       const order = el("input", undefined, undefined, "order"); order.type = "text"; order.value = orderDraft;
@@ -454,13 +490,15 @@
         row.append(label(short, title), input, hint, inherit); fieldsHost.append(row);
         rows.set(key, {input, hint, inherit, numeric});
       }
-      const protection = el("section");
+      const protection = el("section", undefined, "ap-protect");
       const soc = el("p"), night = el("p"), cutoff = el("p");
       protection.append(el("h3", "全局保护"), el("p", "以下设置仅在全局默认中修改。", "q-sub"), soc, night, cutoff);
       actionStatus = el("p", undefined, "q-sub");
-      host.append(reset, protection, changes, undo, save);
+      host.append(reset, protection);
       if (remove) host.append(remove);
-      host.append(actionStatus);
+      const footer = el("div", undefined, "ap-actions");
+      footer.append(undo, save);
+      host.append(changes, actionStatus, footer);
       function update(active) {
         const selected = app ? value("CATEGORY") || auto : name, cat = selected === globalCategory ? "" : selected;
         const deleted = app && value("DELETED") === "1";
@@ -516,11 +554,16 @@
       const title = page === "detail" ? detail.scope === "category" ? catLabel(detail.name) + " · 分类模板" :
         (labels.get(detail.name) || detail.name) + " · 应用规则" : {menu: "策略", groups: "分类模板", apps: "应用规则"}[page];
       heading = el("h2", title, undefined, "title"); heading.tabIndex = -1;
+      heading.hidden = page === "menu";
+      id("info").hidden = page !== "menu";
       host.append(heading);
       if (page === "detail") detailPage();
       else if (page === "groups") {orderDraft = doc.order.join(" "); groupDirectory();}
       else appDirectory();
-      if (focus) heading.focus();
+      if (focus) {
+        heading.focus({preventScroll: true});
+        window.scrollTo?.(0, 0);
+      }
     }
     async function persist(scope, name, changes) {
       if (!ready || busy) return false;
@@ -529,6 +572,7 @@
         const next = patch(raw, scope, name, changes), parsed = parseRules(next);
         await saveRules(exec, encode, rulesPath, raw, next);
         doc = parsed; raw = next;
+        report({...stats, rules: doc.app.size});
         if (detail) {detail.edits.clear(); detail.badInput.clear(); detail.isNew = false;}
         render(); status("策略已保存");
         return true;
@@ -541,6 +585,8 @@
     return {
       load,
       ensureLoaded,
+      displayName(pkg) { return labels.get(pkg) || pkg; },
+      waitForLabels: () => stats.state === "labels" ? labelsPending : Promise.resolve(),
       updateConfig(next) {
         ++configRevision;
         cfg = {...next};

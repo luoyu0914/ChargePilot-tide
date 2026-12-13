@@ -32,6 +32,7 @@ typedef struct {
     /* Bypass settings */
     int bypass_manual;
     int bypass_auto_game;
+    int game_bypass_grace; /* 15 seconds after foreground loss, opt-in */
     game_policy_t game_policy;
     int game_max_ma;
     int bypass_temp_enable;

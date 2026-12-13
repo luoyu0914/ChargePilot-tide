@@ -392,6 +392,8 @@ void app_policy_resolve(cp_app_policy_t *p, const cp_config_t *base, charge_src_
         out->cfg = *base;
         return;
     }
+    out->block_game_grace = opt.bypass == 0;
+    out->block_pseudo_grace = (has(app, PSEUDO) || has(group, PSEUDO)) && !opt.pseudo;
     out->game_trigger = !strcmp(cat, "game");
     if (opt.bypass == 1) {
         out->game_trigger = true;

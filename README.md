@@ -9,7 +9,19 @@
 
 Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过离线 WebUI 查看电池侧功率，按全局、云控分类或单个应用设置充电策略。限流、停充和真旁路是否可用，取决于设备实际暴露的接口。
 
-**[下载安装包](https://github.com/luoyu0914/ChargePilot-tide/releases) · [用户使用教程](docs/USER_GUIDE.md) · [离线教程 HTML](docs/USER_GUIDE.html) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/luoyu0914/ChargePilot-tide/issues)**
+**[下载 v1.1.0 正式版](https://github.com/luoyu0914/ChargePilot-tide/releases/download/v1.1.0/ChargePilot-tide_v1.1.0.zip) · [所有版本](https://github.com/luoyu0914/ChargePilot-tide/releases) · [用户使用教程](docs/USER_GUIDE.md) · [离线教程 HTML](docs/USER_GUIDE.html) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/luoyu0914/ChargePilot-tide/issues)**
+
+## WebUI 界面预览
+
+| 概览 | 策略 | 全局默认 | 诊断 |
+| :---: | :---: | :---: | :---: |
+| [![概览：电量、净功率和趋势](docs/screenshots/overview.png)](docs/screenshots/overview.png) | [![策略：应用搜索和分类模板](docs/screenshots/policies.png)](docs/screenshots/policies.png) | [![全局默认：温控、电流与游戏旁路](docs/screenshots/settings.png)](docs/screenshots/settings.png) | [![诊断：版本核对和设备能力](docs/screenshots/diagnostics.png)](docs/screenshots/diagnostics.png) |
+
+界面跟随系统深浅色，点击截图可查看大图。以上为 **v1.1.0** 离线 WebUI 使用示例数据渲染的截图，不代表特定设备的实测表现。
+
+- **想临时改一次充电？** 在「概览 → 临时调整」操作，不改长期配置。
+- **切出游戏回复消息？** 在「策略 → 全局默认 → 游戏策略」开启「切出游戏后保持旁路 15 秒」。只延续已开启的有线游戏旁路，不会把限流变成真旁路。
+- **想知道为什么充得慢？** 在「诊断 → 本次充电诊断」对照请求上限、节点回读和电池实测。
 
 模块作者：**玖清雨「软件hachimia+gpt-6.3-astra」** · 许可证：[GPL-3.0](LICENSE)。此项目基于 [ChargePilot](https://github.com/luoyi0914/ChargePilot)，保留原项目历史和贡献者署名。
 
@@ -19,7 +31,7 @@ Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过�
 
 ## 分应用配置
 
-从 WebUI 的 **策略 → 分类 / 应用** 开始。分类和单个应用都只保存改过的字段：例如导航分类设为 3 A，《某导航》只设温墙；日后修改分类电流，该应用会自动跟随。清空某项覆盖即可恢复继承。
+从 WebUI 的 **策略 → 分类模板 / 应用规则** 开始。分类和单个应用都只保存改过的字段：例如导航分类设为 3 A，《某导航》只设温墙；日后修改分类电流，该应用会自动跟随。清空某项覆盖即可恢复继承。
 
 - 策略页按当前 Android 用户的已安装名单搜索，没建过规则也可查找。首次打开会在后台离线读取 APK 名称；包名可立即搜索。未解析到名称的应用显示包名；换机、首次升级后可能需要稍等。名称缓存仅在本机，不创建或修改充电规则。
 - 首次启动只读导入已识别的小米显示云控名单，随后每 6 小时检查一次；不支持的系统仍可手动添加。默认只看已安装应用，云控已移除的历史条目有标记，不会覆盖手动分类或复活已删除的条目。
@@ -36,7 +48,7 @@ Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过�
    - **硬安全红线**：`47.0°C`（可调）最高优先级硬切保护 + 硬件 JEITA/芯片级保护底线。
 
 2. **直接恒流模式 (`cc`)**
-   - 支持 WebUI 快捷档位与滑动条直设目标电流。
+   - 支持在 WebUI 使用滑动条或精确输入设置目标电流。
    - 提供独立开关 `CC_BYPASS_THERMAL_WALL`：默认 `0`（日常温墙仍兜底限流）；开启 `1` 时跳过日常温墙直冲目标电流，但 `HARD_CUTOFF_TEMP` 硬红线始终生效。
 
 3. **有线旁路与游戏限流**
@@ -57,7 +69,8 @@ Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过�
    - 无需外网 CDN、不常驻 HTTP 服务，通过 `ksu.exec` 读写配置、原子落盘热生效。
    - 概览的温度、温墙、电流与带正负号的功率趋势使用守护进程采样；功率为电池侧电压 × 电流，充入为正、放出为负，不代表整机功耗。旧版历史没有功率数据，不补算。
    - 概览可一次提交多项临时调整，仅覆盖选中的策略字段，不写配置。守护进程观测外部电源断开满 10 秒才清除，短时重连可保留。手动停充、热保护和 SOC 保持不会被当成断电；保护仍优先，试运行不接受临时指令。
-   - 诊断分开显示模块请求上限、节点回读与电池实测，并保留硬件能力表、手动节点覆写、日志和诊断快照导出。
+   - 诊断分开显示用户、适配和当前请求上限、写入前节点回读与电池实测，另有旁路命令结果、温控步进、策略事件和版本核对。
+   - 显示云控、安装及名称统计。诊断快照附近期采样和策略记录，默认不导出前台与匹配包名或应用名单。详见使用教程。
 
 ---
 
@@ -82,7 +95,7 @@ flowchart TD
 
 ## 多机型 HAL 适配优先级
 
-1. **手动节点覆写**：WebUI「硬件诊断」页开启 `HAL_OVERRIDE_ENABLE` 并填入自定义 sysfs 路径与单位。
+1. **手动节点覆写**：WebUI「诊断 → 手动节点覆写」中开启 `HAL_OVERRIDE_ENABLE` 并填入自定义 sysfs 路径与单位。
 2. **机型配置文件**：自动匹配 `module/profiles/<ro.product.device>.conf`（当前内置 `warsaw.conf` 作为小米 HyperOS MCA 基准，并附 `example.conf` 模板）；缺失能力由自动探测补全。
 3. **运行时自动探测**：依次探测 `auto:xiaomi_mca` → `auto:generic_psy`（自动跳过无实际效力的 `business_battery` `charge_control_limit`，并通过写权限位过滤 `0444` 只读节点）。
 4. **安全降级**：若未发现任何可写控制节点，自动降级为 **Dry-Run 只读观测模式**，不盲写未知节点。
@@ -113,7 +126,7 @@ sh /data/adb/modules/charge_pilot/charge-control.sh toggle
 `toggle` 读取守护进程状态，按和首页按钮相同的规则提交开始或停止请求；也可指定 `start` 或 `stop`，重复执行不会反向切换。`status` 只输出当前可执行的动作。状态过期、未插电、试运行或硬保护时不会提交命令。
 
 ### 3. 首次试用建议
-- 首次在新机型上运行，建议先在「策略 → 全局默认」开启并保存 **Dry-Run 试运行**，进入「诊断」页核对探测到的控制节点与能力表，再关闭 Dry-Run 进入正式控温。
+- 首次在新机型上运行，建议先在「策略 → 全局默认」开启并保存 **仅观察模式**，进入「诊断」页核对探测到的控制节点与能力表，再关闭 Dry-Run 进入正式控温。
 - 也可先下载 Release 中的只读探测脚本 `probe_device.sh` 在 Root Shell 中运行：
   ```sh
   sh probe_device.sh
@@ -135,6 +148,7 @@ sh /data/adb/modules/charge_pilot/charge-control.sh toggle
 | `MAX_MA_WIRED` / `MAX_MA_SCREEN_ON` / `MAX_MA_WIRELESS` | `12000` / `6000` / `5000` | 有线息屏 / 有线亮屏 / 无线最大目标电流（mA） |
 | `CC_MA` / `CC_BYPASS_THERMAL_WALL` | `6000` / `0` | 恒流目标电流 / 是否跳过日常温墙（硬红线仍有效） |
 | `BYPASS_MANUAL` / `BYPASS_AUTO_GAME` | `0` / `1` | 手动旁路 / 前台游戏自动旁路 |
+| `GAME_BYPASS_GRACE` | `0` | 开启后，亮屏切出游戏时延续已开启的有线游戏旁路 15 秒，切回取消计时。不会把只限流升级成旁路。 |
 | `GAME_POLICY` / `GAME_MAX_MA` | `bypass` / `2000` | 游戏策略：沿用旁路，或 `current` 仅限制有线电流；游戏上限不会抬高已有温控或夜间限制 |
 | `BYPASS_TEMP_ENABLE` / `BYPASS_TEMP_ON` / `BYPASS_TEMP_OFF` | `0` / `420` / `390` | 温度真旁路（默认关闭）：有线且设备支持真旁路时，42°C 进入，39°C 退出；保留低电和高温保护 |
 | `BYPASS_LOW_SOC_GUARD` / `BYPASS_MIN_SOC` | `1` / `20` | 低电保底开关与最低允许旁路电量（带 `+2%` 回差） |
@@ -153,6 +167,14 @@ make test
 
 # 2. 交叉编译静态 ARM64 守护进程并打包可刷入模块 zip
 make package
+```
+
+在可执行的 Android 私有工作区，也可以使用 Clang 做宿主测试、Zig 的 musl 工具链交叉构建静态 ARM64 包（需要 Make、Node、Python、JDK、zip、LLVM 工具）：
+
+```sh
+make test HOST_CC=cc WARN_FLAGS='-Wall -Wextra -Werror' BUILD_EXEC_DIR="$PWD/build/test-bin"
+python3 tools/labels/test_labels.py
+make package CROSS_CC='zig cc -target aarch64-linux-musl -mcpu=baseline' STRIP=llvm-strip WARN_FLAGS='-Wall -Wextra -Werror'
 ```
 
 详细内部设计见 [架构设计文档](docs/ARCHITECTURE.md)。

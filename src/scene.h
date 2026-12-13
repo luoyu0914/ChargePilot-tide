@@ -19,7 +19,7 @@ typedef struct {
 
 void scene_init(cp_scene_t *sc, const char *sysfs_root);
 screen_state_t scene_get_screen(cp_scene_t *sc, double now_s);
-const char *scene_get_fg_pkg(cp_scene_t *sc, double now_s, bool need_fg);
+const char *scene_get_fg_pkg(cp_scene_t *sc, double now_s, bool need_fg, bool refresh);
 int scene_get_local_min_of_day(cp_scene_t *sc);
 double scene_monotonic_sec(void);
 

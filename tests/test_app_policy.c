@@ -68,6 +68,7 @@ static void test_precedence(void) {
     assert(out.cfg.cc_bypass_thermal_wall && !out.explicit_cc_skip);
     foreground("com.Old"); assert(!strcmp(out.category, "image") && !out.game_trigger);
     foreground("com.Only"); assert(!strcmp(out.pkg, "com.Only") && !*out.category && !out.cfg.night_enable && out.night_exception);
+    assert(out.block_game_grace);
     foreground("com.Bad"); assert(!*out.pkg && !memcmp(&out.cfg, &base, sizeof(base)));
     write_text(RULES, "app com.Old DELETED 1\napp com.Old CATEGORY game\ncategory game ALLOW_PSEUDO 1\n");
     assert(app_policy_reload(p) == 1);
@@ -132,7 +133,7 @@ static void test_cache_and_legacy(void) {
     write_text(RULES, "app com.Old ALLOW_PSEUDO 1\n"); assert(app_policy_reload(p) == 1);
     foreground("com.Old"); assert(out.allow_pseudo && out.managed);
     write_text(RULES, "app com.Old ALLOW_PSEUDO 0\n"); assert(app_policy_reload(p) == 1);
-    foreground("com.Old"); assert(!out.allow_pseudo && out.managed);
+    foreground("com.Old"); assert(!out.allow_pseudo && out.managed && out.block_pseudo_grace);
     write_text(CLOUD, "com.cache read active\n"); assert(app_policy_reload(p) == 1);
     FILE *fp = fopen(CLOUD, "w"); assert(fp);
     for (int i = 0; i <= CP_APP_MAX_CLOUD_ROWS; i++) fprintf(fp, "com.n%d game active\n", i);

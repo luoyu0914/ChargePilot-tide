@@ -12,6 +12,8 @@ typedef struct {
     char history_path[CP_MAX_PATH];
     char log_path[CP_MAX_PATH];
     int history_rows;
+    char policy_key[512];
+    char last_profile[CP_MAX_PKG_LEN];
 } cp_telemetry_t;
 
 int telemetry_init(cp_telemetry_t *tel, const char *moddir);
@@ -19,6 +21,7 @@ void telemetry_log(cp_telemetry_t *tel, const char *level, const char *fmt, ...)
 int telemetry_write_status(cp_telemetry_t *tel,
                            bool running,
                            bool auto_dry_run,
+                           const cp_config_t *global,
                            const cp_config_t *cfg,
                            const cp_hal_t *hal,
                            const sensor_snapshot_t *sens,

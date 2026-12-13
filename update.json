@@ -1,6 +1,6 @@
 {
-  "version": "v1.1.0-beta.8",
-  "versionCode": 112,
-  "zipUrl": "https://github.com/luoyu0914/ChargePilot-tide/releases/download/v1.1.0-beta.8/ChargePilot-tide_v1.1.0-beta.8.zip",
+  "version": "v1.1.0",
+  "versionCode": 116,
+  "zipUrl": "https://github.com/luoyu0914/ChargePilot-tide/releases/download/v1.1.0/ChargePilot-tide_v1.1.0.zip",
   "changelog": "https://raw.githubusercontent.com/luoyu0914/ChargePilot-tide/main/CHANGELOG.md"
 }

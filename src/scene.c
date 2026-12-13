@@ -279,7 +279,7 @@ static int fg_focus_line_cb(const char *line, void *vctx) {
     return 0;
 }
 
-const char *scene_get_fg_pkg(cp_scene_t *sc, double now_s, bool need_fg) {
+const char *scene_get_fg_pkg(cp_scene_t *sc, double now_s, bool need_fg, bool refresh) {
     if (!sc) return "";
     if (!need_fg) {
         sc->last_fg_pkg[0] = '\0';
@@ -306,7 +306,7 @@ const char *scene_get_fg_pkg(cp_scene_t *sc, double now_s, bool need_fg) {
         return "";
     }
 
-    if ((now_s - sc->last_fg_check_s) < 8.0) {
+    if (!refresh && (now_s - sc->last_fg_check_s) < 8.0) {
         return sc->last_fg_pkg;
     }
     sc->last_fg_check_s = now_s;

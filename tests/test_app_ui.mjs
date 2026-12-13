@@ -59,9 +59,9 @@ try {
   fs.writeFileSync(path.join(dir, 'runtime/cloud-apps.tsv'), 'com.Game image active\ncom.Game\tgame\tactive\ncom.Game read removed\ncom.reader read active\ncom.uninstalled navigation removed\n');
   fs.writeFileSync(path.join(dir, 'games.list'), 'com.Game\n');
   fs.writeFileSync(path.join(dir, 'config.conf'), 'CHARGE_MODE=thermal\nCC_MA=6000\nWALL_IDLE=430\nWALL_SCREEN_ON=400\nHARD_CUTOFF_TEMP=470\nMIN_SAFE_MA=1000\n');
-  const statuses = [];
+  const statuses = [], reports = [];
   let global = false;
-  const editor = api.mount({moddir: dir, exec, encode, onStatus: s => statuses.push(s), onGlobal: () => {global = true;},
+  const editor = api.mount({moddir: dir, onStats: s => reports.push(s), exec, encode, onStatus: s => statuses.push(s), onGlobal: () => {global = true;},
     parseConfig: s => Object.fromEntries(s.trim().split('\n').map(l => l.split('=')))});
   const load = click('refresh');
   assert.equal(editor.load(), load); // double entry reuses the in-progress load
@@ -75,6 +75,7 @@ try {
   assert.match(ui('title').text, /应用规则/);
   click('back');
   await Promise.resolve(); // metadata is optional and resolves in the background
+  assert.deepEqual({...reports.at(-1)}, {state:'ready', installed:4, labels:2, categories:3, active:2, history:1, matched:2, rules:0});
   assert.equal(pmCalls, 1); assert.equal(ui('controls').disabled, false);
   assert.ok(statuses.includes('名单已读取'));
   assert.equal(ui('list').text, '');
@@ -181,8 +182,12 @@ try {
   confirms = [false, true];
   await click('refresh'); click('apps'); assert.match(ui('list').text, /无法获取名称.*com.Game/);
   input('search', 'com.tencent.tmgp.dfm'); assert.match(ui('list').text, /com\.tencent\.tmgp\.dfm/);
+  assert.equal(reports.at(-1).state, 'labels_error');
+  assert.equal(reports.at(-1).labels, null);
   pmFails = true;
   await click('refresh'); assert.match(ui('status').text, /读取已安装应用失败/);
+  assert.equal(reports.at(-1).state, 'packages_error');
+  assert.equal(reports.at(-1).installed, null);
   await editor.openApp('com.Game'); assert.match(ui('from-ALLOW_PSEUDO').text, /默认：关闭/);
   const reload = click('refresh');
   assert.equal(editor.ensureLoaded(), reload);

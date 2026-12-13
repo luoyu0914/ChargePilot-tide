@@ -60,6 +60,9 @@ typedef struct {
     int current_sign_hint;
 
     /* Applied state tracking for idempotent writes & safe restore */
+    /* Last actual bypass command, not a measurement of the battery power path. */
+    const char *bypass_result;
+    bool limit_write_failed;
     bool applied_bypass;
     double last_bypass_assert_s;
     bool applied_stop;

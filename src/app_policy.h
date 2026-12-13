@@ -21,6 +21,7 @@ typedef struct {
      * the resulting app request, not device capability or an applied action.
      * allow_pseudo is permission for that request ONLY (not manual/SOC/temp). */
     bool game_trigger, prefer_bypass, allow_pseudo;
+    bool block_game_grace, block_pseudo_grace; /* explicit foreground opt-outs */
 } cp_app_result_t;
 
 /* Single-owner API. Creation allocates an empty cache. Call reload before use

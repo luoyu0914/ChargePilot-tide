@@ -573,6 +573,7 @@ int hal_probe(cp_hal_t *hal, const cp_config_t *cfg) {
     if (!hal || !cfg) return -1;
 
     /* Reset probed fields while preserving identity and applied tracking */
+    hal->bypass_result = NULL;
     hal->caps = HAL_CAP_NONE;
     hal->wired_node[0] = '\0';
     hal->wireless_node[0] = '\0';
@@ -790,6 +791,8 @@ static int apply_bypass_state(cp_hal_t *hal, bool enable, double now_s) {
     } else {
         return 0;
     }
+    hal->bypass_result = enable ? (rc == 0 ? "enable_ok" : "enable_failed")
+                                : (rc == 0 ? "disable_ok" : "disable_failed");
     if (rc == 0) {
         hal->applied_bypass = enable;
         hal->last_bypass_assert_s = enable ? now_s : -1000.0;
@@ -815,7 +818,7 @@ static int apply_stop_state(cp_hal_t *hal, bool stop) {
     return rc;
 }
 
-static int apply_current_limit(cp_hal_t *hal, const sensor_snapshot_t *sens, int target_ma) {
+static int write_current_limit(cp_hal_t *hal, const sensor_snapshot_t *sens, int target_ma) {
     if (target_ma <= 0 || !sens) return 0;
     char buf[64];
 
@@ -851,10 +854,17 @@ static int apply_current_limit(cp_hal_t *hal, const sensor_snapshot_t *sens, int
     return 0;
 }
 
+static int apply_current_limit(cp_hal_t *hal, const sensor_snapshot_t *sens, int target_ma) {
+    int rc = write_current_limit(hal, sens, target_ma);
+    hal->limit_write_failed = rc != 0;
+    return rc;
+}
+
 int hal_apply_decision(cp_hal_t *hal, const cp_config_t *cfg, const sensor_snapshot_t *sens,
                        const engine_decision_t *dec, double now_s, bool effective_dry_run) {
     (void)cfg;
     if (!hal || !sens || !dec) return -1;
+    hal->limit_write_failed = false;
     if (effective_dry_run) return 0;
 
     if (sens->src == CHG_SRC_NONE || dec->state == ARB_UNPLUGGED) {

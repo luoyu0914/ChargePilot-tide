@@ -5,9 +5,7 @@
 #include <string.h>
 
 #define HARD_CUTOFF_HYST_DECI 15   /* 1.5 degC recovery hysteresis */
-#define GAME_GRACE_S          15.0
 #define TIGHTEN_COOLDOWN_S    6.0
-#define RELAX_COOLDOWN_S      20.0
 
 static int clamp_int(int val, int lo, int hi) {
     if (val < lo) return lo;
@@ -164,19 +162,18 @@ static int update_thermal_stepper(cp_engine_t *eng, const cp_config_t *cfg, cons
             eng->thermally_throttled = true;
             eng->last_tighten_s = in->now_s;
         }
-    } else if (pred->signal == PRED_RELAX_CANDIDATE) {
-        bool very_cool = (in->temp_deci_c <= active_wall - cfg->band_deci - 30);
-        double cooldown = very_cool ? 15.0 : RELAX_COOLDOWN_S;
+    } else if (eng->thermally_throttled && pred->signal == PRED_RELAX_CANDIDATE) {
+        /* Margin below the lower edge, not below the wall itself. */
+        double margin = (active_wall - cfg->band_deci) / 10.0 - pred->control_temp_c;
+        double cooldown = margin >= 2.0 ? 9.0 : margin >= 1.0 ? 12.0 : 15.0;
+        int rise = margin >= 2.0 ? 1000 : margin >= 1.0 ? 750 : 400;
+        /* Leave time for heat to reach the sensor at higher currents. */
+        if (eng->thermal_ma >= 6000) {
+            cooldown += 3.0;
+            rise = rise * 4 / 5;
+        }
         if ((in->now_s - eng->last_tighten_s) >= cooldown &&
             (in->now_s - eng->last_relax_s) >= cooldown) {
-            int rise;
-            if (very_cool) {
-                rise = 1000;
-            } else {
-                rise = (eng->thermal_ma * 8) / 100;
-                if (rise < 300) rise = 300;
-                if (rise > 500) rise = 500;
-            }
             eng->thermal_ma = clamp_int(eng->thermal_ma + rise, cfg->min_safe_ma, ceil_ma);
             if (eng->thermal_ma >= ceil_ma) {
                 eng->thermally_throttled = false;
@@ -215,6 +212,7 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
     /* Reset predictor & stepper when switching between wired and wireless */
     if (eng->last_src != CHG_SRC_NONE && eng->last_src != in->src) {
         predictor_reset(&eng->predictor);
+        eng->thermally_throttled = false;
         eng->thermal_ma = 0;
         eng->last_tighten_s = -1000.0;
         eng->last_relax_s = -1000.0;
@@ -403,9 +401,9 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
     bool holding = grace_eligible && previous.target_ma > 0 && in->bypass_applied &&
                    !bypass_req && !game_hit && !in->app_is_game && !in->block_game_grace;
     if (holding) {
-        if (!previous.deadline_s) previous.deadline_s = in->now_s + GAME_GRACE_S;
+        if (!previous.deadline_s) previous.deadline_s = in->now_s + cfg->game_bypass_grace_sec;
         double remaining = previous.deadline_s - in->now_s;
-        holding = remaining > 0 && remaining <= GAME_GRACE_S;
+        holding = remaining > 0 && remaining <= cfg->game_bypass_grace_sec + 1e-9;
     }
 
     /* =====================================================================
@@ -492,7 +490,7 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
     }
     if (holding && !eng->bypass_guard_active) {
         eng->game_grace = previous;
-        out.game_grace_sec = (int)ceil(previous.deadline_s - in->now_s);
+        out.game_grace_sec = clamp_int((int)ceil(previous.deadline_s - in->now_s), 1, cfg->game_bypass_grace_sec);
         out.state = ARB_BYPASS_ACTIVE;
         out.want_bypass = true;
         out.target_ma = base_ma < previous.target_ma ? base_ma : previous.target_ma;

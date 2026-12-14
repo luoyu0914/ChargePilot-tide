@@ -248,10 +248,12 @@ assert.equal(byId.get('power-panel').hidden, true);
 assert.ok(byId.get("trend-svg").innerHTML.includes("<path"), "SVG trend chart should render paths");
 assert.equal(byId.get("cfg-band").value, "3", "BAND=3 (±0.3C) should populate cleanly");
 
+assert.equal(byId.get('cfg-horizon').value, '90');
+assert.match(fs.readFileSync(path.join(webroot, 'index.html'), 'utf8'), /id="cfg-horizon" min="15" max="300" step="1" value="90"/);
 // Old configs preserve the existing game switch and acquire compatible defaults.
 const confPath = "/data/adb/modules/charge_pilot/config.conf";
 const sceneDefaults = {
-  BYPASS_AUTO_GAME: "0", GAME_BYPASS_GRACE: "0", GAME_POLICY: "bypass", GAME_MAX_MA: "2000",
+  BYPASS_AUTO_GAME: "0", GAME_BYPASS_GRACE: "0", GAME_BYPASS_GRACE_SEC: "15", GAME_POLICY: "bypass", GAME_MAX_MA: "2000",
   BYPASS_TEMP_ENABLE: "0", BYPASS_TEMP_ON: "420", BYPASS_TEMP_OFF: "390"
 };
 function assertSaved(entries) {
@@ -288,11 +290,13 @@ assert.equal(mockFs[runtime + "charge.request"], "start\n");
 byId.get("cfg-cc-bypass-wall").checked = true;
 byId.get("cfg-wall-wls-en").checked = true;
 byId.get("cfg-wall-wls").value = "415";
+byId.get('cfg-horizon').value = '300';
 byId.get("btn-save-scenes").dispatch("click");
 await new Promise((r) => setTimeout(r, 20));
 assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("CC_BYPASS_THERMAL_WALL=1"));
 assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("WALL_WIRELESS=415"));
 
+assertSaved({PRED_HORIZON_S: '300'});
 // Strategy changes are drafts until the single global save.
 byId.get("quick-dry-run").checked = true;
 byId.get("quick-dry-run").dispatch("change");
@@ -317,7 +321,28 @@ byId.get("cfg-bypass-temp-on").dispatch("input");
 assert.equal(byId.get("lbl-bypass-temp-on").textContent, "43.2 °C");
 assert.equal(byId.get("lbl-bypass-temp-off").textContent, "39.8 °C");
 byId.get("cfg-bypass-auto").checked = true;
+assert.equal(byId.get("game-grace-duration").hidden, true);
 byId.get("cfg-game-grace").checked = true;
+byId.get("cfg-game-grace").dispatch("change");
+assert.equal(byId.get("game-grace-duration").hidden, false);
+const seconds = byId.get("exact-game-grace-sec"), slider = byId.get("cfg-game-grace-sec");
+assert.equal(seconds.value, "15");
+slider.value = "300"; slider.dispatch("input");
+assert.equal(seconds.value, "300");
+assert.match(byId.get("summary-game").textContent, /300 秒/);
+const savedBefore = mockFs[confPath];
+for (const bad of ["", "0", "301", "1.5", "-3"]) {
+  seconds.value = bad; seconds.dispatch("input");
+  byId.get("btn-save-scenes").dispatch("click");
+  await new Promise(setImmediate);
+  assert.equal(mockFs[confPath], savedBefore);
+}
+byId.get("cfg-game-grace").checked = false; byId.get("cfg-game-grace").dispatch("change");
+assert.equal(seconds.value, "300");
+byId.get("cfg-game-grace").checked = true; byId.get("cfg-game-grace").dispatch("change");
+seconds.value = "37"; seconds.dispatch("input");
+assert.equal(slider.value, "37");
+assert.match(byId.get("summary-game").textContent, /37 秒/);
 byId.get("cfg-game-policy").value = "current";
 byId.get("cfg-game-max-ma").value = "3000";
 
@@ -329,13 +354,14 @@ assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("BYPASS_
 
 const customScenes = {
   BYPASS_TEMP_ENABLE: "1", BYPASS_TEMP_ON: "432", BYPASS_TEMP_OFF: "398",
-  BYPASS_AUTO_GAME: "1", GAME_BYPASS_GRACE: "1", GAME_POLICY: "current", GAME_MAX_MA: "3000"
+  BYPASS_AUTO_GAME: "1", GAME_BYPASS_GRACE: "1", GAME_BYPASS_GRACE_SEC: "37", GAME_POLICY: "current", GAME_MAX_MA: "3000"
 };
 assertSaved({ ...customScenes, NIGHT_MAX_MA: "2000", MAX_MA_WIRED: "12345", FUTURE_KEY: "keep=me" });
 await sandbox.__CP_UI__.loadInitialConfig();
 assert.equal(byId.get("cfg-bypass-temp-enable").checked, true);
 assert.equal(byId.get("cfg-game-policy").value, "current");
 assert.equal(byId.get("cfg-game-grace").checked, true);
+assert.equal(seconds.value, "37");
 assert.equal(byId.get('summary-game').textContent, '只限流');
 assert.equal(byId.get("lbl-game-max-ma").textContent, "3000 mA");
 byId.get("quick-dry-run").checked = false;
@@ -380,11 +406,15 @@ for (const [state, text, target] of [["bypass_retry", "旁路未生效，等待�
 }
 
 mockFs[runtime + "status.json"] = JSON.stringify({...paused, state:"bypass_active", applied_bypass:true,
-  game_grace_sec:12, reason:"game_bypass_grace", effective_dry_run:false});
+  game_grace_sec:12, game_grace_duration_s:37, reason:"game_bypass_grace", effective_dry_run:false});
 await sandbox.__CP_UI__.pollTelemetry();
 assert.match(byId.get("hdr-state-pill").textContent, /游戏模拟旁路保持.*12 秒/);
 assert.match(byId.get("overview-reason").textContent, /切回游戏/);
 assert.match(byId.get("diag-reason").textContent, /12 秒/);
+assert.match(byId.get('diag-bypass').children.map(e => e.children[1].textContent).join(' '), /剩余 12 秒 .*共 37 秒/);
+mockFs[runtime + 'status.json'] = JSON.stringify({...paused, state:'bypass_retry', reason:'bypass_disable_failed_retry', applied_bypass:true, effective_dry_run:false});
+await sandbox.__CP_UI__.pollTelemetry();
+assert.match(byId.get('hdr-state-pill').textContent, /关闭失败/);
 assert.equal(byId.has("btn-add-game"), false);
 assert.ok(byId.has("session-form"));
 mockFs[runtime + "status.json"] = JSON.stringify({ ...paused, current_valid: false,
@@ -430,7 +460,7 @@ assert.equal(sandbox.__CP_UI__.parseHistoryCsv("1,35,36,40,4000,5000,56,thermal,
 const version = fs.readFileSync(path.join(webroot, '../module.prop'), 'utf8').match(/^version=v(.+)$/m)[1];
 const fixture = {...paused, version, global_wired_ma:25000, hal_wired_max_ma:22000, target_ma:22000,
   state:'bypass_active', source:'wired', screen:'interactive', wired_readback:22000000, thermal_step_ma:-1500,
-  pred_signal:'tighten_forecast', thermal_limit_ma:10000, bypass_result:'enable_failed', want_bypass:true,
+  pred_signal:'tighten_forecast', control_temp_c:35.7, pred_horizon_s:90, thermal_limit_ma:10000, bypass_result:'enable_failed', want_bypass:true,
   reason:'game_bypass:com.private.app', fg_pkg:'com.private.app', profile_pkg:'com.private.app'};
 mockFs[runtime + 'status.json'] = JSON.stringify(fixture);
 await sandbox.__CP_UI__.pollTelemetry();
@@ -438,12 +468,12 @@ const pairText = el => el.children.map(node => node.textContent).join('：');
 const gridText = id => byId.get(id).children.map(pairText).join(' ');
 assert.equal(byId.get('version-warning').classList.contains('hidden'), true);
 assert.match(gridText('diag-values'), /有线全局设置：25000 mA.*有线适配上限：22000 mA.*节点回读：22000 mA/);
-assert.match(gridText('diag-thermal'), /预测触发收紧.*本轮步进：-1500 mA/);
+assert.match(gridText('diag-thermal'), /90 秒预测：36.1 °C.*温控判定温度：35.7 °C.*预测触发收紧.*本轮步进：-1500 mA/);
 assert.match(gridText('diag-bypass'), /模拟旁路.*开启失败/);
 assert.match(byId.get('diag-limit-note').textContent, /高于/);
 assert.equal(byId.get('hdr-state-pill').textContent, '旁路命令失败');
 mockFs[runtime + 'daemon.log'] += '2026-12-12T06:19:20Z [INFO] state=bypass_active target=1200mA temp=40.6C pred=41.00C soc=70% src=wired dry=0 reason=game_bypass:com.private.app\n' +
-  '2026-12-12T06:19:25Z [POLICY] state=thermal src=wired mode=thermal dry=0 target=10000 wall=435 signal=tighten_forecast category=game temp=42.5 pred=45.15 slope=2.2 step=-1500 reason=thermal_tighten_forecast_10000mA\n';
+  '2026-12-12T06:19:25Z [POLICY] state=thermal src=wired mode=thermal dry=0 target=10000 wall=435 signal=tighten_forecast category=game temp=42.5 pred=45.15 horizon=90 control=43.83 slope=2.2 step=-1500 reason=thermal_tighten_forecast_10000mA\n';
 tabBtns[3].dispatch("click");
 await new Promise((r) => setTimeout(r, 10));
 assert.ok(byId.get("diag-log-box").textContent.includes("ChargePilot started"));
@@ -468,6 +498,10 @@ assert.equal(diagJson.versions.match, true);
 assert.equal(diagJson.history.length, 3);
 assert.equal(diagJson.history[0].power_mw, null);
 assert.equal(diagJson.policy_events.length, 2);
+assert.equal(diagJson.status.control_temp_c, 35.7);
+assert.equal(diagJson.policy_events[0].control_temp_c, null);
+assert.equal(diagJson.policy_events[1].control_temp_c, 43.83);
+assert.equal(diagJson.policy_events[1].pred_horizon_s, 90);
 assert.equal(diagJson.policy_events[0].target_ma, 1200);
 assert.equal(diagJson.policy_events[1].step_ma, -1500);
 assert.equal(diagJson.policy_events[1].wall_c, 43.5);
@@ -491,6 +525,7 @@ mockFs[runtime + 'status.json'] = JSON.stringify({...fixture, source:'none', sta
 await sandbox.__CP_UI__.pollTelemetry();
 assert.equal(byId.get('m-pred').textContent, '—');
 assert.match(byId.get('diag-match').textContent, /未接电/);
+assert.match(byId.get('overview-reason').textContent, /低频采样/);
 // Verify stale heartbeat detection in WebUI
 const staleStatus = JSON.parse(mockFs["/data/adb/modules/charge_pilot/runtime/status.json"]);
 staleStatus.ts = Math.floor(Date.now() / 1000) - 600;

@@ -31,9 +31,21 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-app-ui-'));
 const rules = path.join(dir, 'app-rules.conf');
 let pmFails = false, failOn = '', pmCalls = 0, toolAvailable = true, confirms = [];
 sandbox.window.confirm = () => confirms.shift() ?? true;
+const digest = 'e'.repeat(64);
+const apps = ['com.Game','com.reader','com.unknown','com.tencent.tmgp.dfm','com.autonavi.minimap',
+  ...Array.from({length:431}, (_,i) => 'com.test.p' + i)];
+const names = ['com.Game\t示例游戏','com.tencent.tmgp.dfm\t三角洲行动', 'com.wrong\tDo not trust unrelated rows',
+  ...apps.slice(5).map((pkg,i) => pkg + '\t示例' + i),
+  'com.autonavi.minimap\t高德地图', 'com.autonavi.minimap\tＡＭＡＰ 导航', '#counts\t432\t2'];
+let truncatePage = false, pages = 0;
 function exec(cmd) {
-  if (cmd.endsWith("/app-catalog.sh' packages")) {pmCalls++; return {errno: pmFails ? 1 : 0, stdout: 'package:com.Game\npackage:com.reader\npackage:com.unknown\npackage:com.tencent.tmgp.dfm\n.\n'};}
-  if (/\/app-catalog\.sh' labels(?: refresh)?$/.test(cmd)) return {errno: toolAvailable ? 0 : 1, stdout: 'com.Game\t示例游戏\ncom.tencent.tmgp.dfm\t三角洲行动\ncom.wrong\tDo not trust unrelated rows\n.\n'};
+  if (cmd.endsWith("/app-catalog.sh' packages")) {pmCalls++; return {errno: pmFails ? 1 : 0, stdout: apps.map(pkg=>'package:'+pkg+'\n').join('')+'.\n'};}
+  if (/\/app-catalog\.sh' index(?: refresh)?$/.test(cmd)) return {errno: toolAvailable ? 0 : 11, stdout: `#index\t${digest}\t${names.length}\n.\n`};
+  if (cmd.includes("/app-catalog.sh' page ")) {
+    const start = Number(cmd.split(' ').at(-1));
+    assert.ok(cmd.endsWith(`page ${digest} ${start}`)); pages++;
+    return {errno:0, stdout:names.slice(start,start+64).join('\n') + (truncatePage && start === 64 ? '\n' : '\n.\n')};
+  }
   if (failOn && cmd.includes(failOn)) return {errno: 1, stderr: '模拟错误'};
   assert.ok(cmd.length < 65000, 'chunk oversized');
   // Model a bridge which appends its own completion marker after each command.
@@ -74,12 +86,17 @@ try {
   assert.equal(await editor.ensureLoaded(), true);
   assert.match(ui('title').text, /应用规则/);
   click('back');
-  await Promise.resolve(); // metadata is optional and resolves in the background
-  assert.deepEqual({...reports.at(-1)}, {state:'ready', installed:4, labels:2, categories:3, active:2, history:1, matched:2, rules:0});
+  await editor.waitForLabels();
+  assert.deepEqual({...reports.at(-1)}, {state:'ready', installed:436, labels:434, categories:3, active:2, history:1, matched:2, rules:0, systemLabels:432, apkLabels:2});
   assert.equal(pmCalls, 1); assert.equal(ui('controls').disabled, false);
   assert.ok(statuses.includes('名单已读取'));
   assert.equal(ui('list').text, '');
   click('global'); assert.equal(global, true);
+  assert.equal(pages, 7);
+  for (const word of ['地图', '高德', '高 德 地 图', 'amap', '导航', 'autonavi']) {
+    input('search',word);
+    assert.match(ui('list').text, /高德地图.*com\.autonavi\.minimap/);
+  }
   input('search', '三角洲');
   assert.match(ui('list').text, /三角洲行动.*com\.tencent\.tmgp\.dfm/);
   input('search', 'com.unknown');
@@ -184,6 +201,12 @@ try {
   input('search', 'com.tencent.tmgp.dfm'); assert.match(ui('list').text, /com\.tencent\.tmgp\.dfm/);
   assert.equal(reports.at(-1).state, 'labels_error');
   assert.equal(reports.at(-1).labels, null);
+  assert.equal(reports.at(-1).labelError, 'reader');
+  truncatePage = true; toolAvailable = true;
+  await click('refresh'); await editor.waitForLabels();
+  assert.equal(reports.at(-1).labelError, 'bridge');
+  assert.equal(reports.at(-1).labels, null);
+  truncatePage = false;
   pmFails = true;
   await click('refresh'); assert.match(ui('status').text, /读取已安装应用失败/);
   assert.equal(reports.at(-1).state, 'packages_error');

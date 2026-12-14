@@ -7,14 +7,16 @@ trap 'rm -rf "$d"' EXIT
 mkdir -p "$d/bin" "$d/mod"; cp "$base/module/app-catalog.sh" "$d/mod/"
 export MOCKROOT="$d"; PATH="$d/bin:$PATH"; export PATH
 shell=$(command -v sh)
-for program in pm cmd app_process; do printf '#!%s\n' "$shell" > "$d/bin/$program"; done
+for program in pm cmd app_process am getprop; do printf '#!%s\n' "$shell" > "$d/bin/$program"; done
+printf 'echo 10\n' >> "$d/bin/am"
+printf 'echo zh-CN\n' >> "$d/bin/getprop"
 cat >> "$d/bin/pm" <<'SH'
 [ ! -f "$MOCKROOT/failpm" ] || exit 1
 [ "$1 $2" = 'list packages' ] || exit 1
 shift 2
 case "$*" in
  '--user current') printf 'package:com.game\n';;
- '-f --user current') printf 'package:/data/app/%s/base.apk=com.game\n' "$(cat "$MOCKROOT/version")";;
+ '-f --user current') [ ! -e "$MOCKROOT/noPaths" ] || exit 1; printf 'package:/data/app/%s/base.apk=com.game\n' "$(cat "$MOCKROOT/version")";;
  *) exit 1;;
 esac
 SH
@@ -24,9 +26,18 @@ printf 'package:com.fallback\n'
 SH
 cat >> "$d/bin/app_process" <<'SH'
 [ "$1 $2" = '/system/bin AppLabels' ] && [ "$CLASSPATH" = "$MOCKROOT/mod/bin/app-labels.jar" ] || exit 1
-grep -q '^package:/data/app/.*/base.apk=com.game$' || exit 1
+if [ -e "$MOCKROOT/noPaths" ]; then grep -q '^package:com.game$' || exit 1
+else grep -q '^package:/data/app/.*/base.apk=com.game$' || exit 1; fi
+case "$3" in
+  --system) [ "$4" = 10 ] || exit 1
+    printf '.\n' >> "$MOCKROOT/systemCount"
+    [ ! -e "$MOCKROOT/systemFailed" ] || exit 1;;
+  --apk) printf '.\n' >> "$MOCKROOT/apkCount";;
+  *) exit 1;;
+esac
 printf '.\n' >> "$MOCKROOT/count"
 [ ! -e "$MOCKROOT/broken" ] || exit 1
+if [ -e "$MOCKROOT/empty" ]; then printf '#counts\t0\t0\n.\n'; exit 0; fi
 printf 'com.game\t三角洲行动\n.\n'
 SH
 chmod +x "$d/bin/"*; echo 1 > "$d/version"
@@ -38,6 +49,14 @@ expected=$(printf 'com.game\t三角洲行动\n.')
 echo 2 > "$d/version"; touch "$d/broken"
 if run labels > "$d/bad"; then exit 1; fi
 [ ! -s "$d/bad" ]; rm "$d/broken"
-[ "$(run labels)" = "$expected" ]; [ "$(wc -l < "$d/count" | tr -d ' ')" = 3 ]
-[ "$(run labels refresh)" = "$expected" ]; [ "$(wc -l < "$d/count" | tr -d ' ')" = 4 ]
+[ "$(run labels)" = "$expected" ]; [ "$(wc -l < "$d/count" | tr -d ' ')" = 4 ]
+[ "$(run labels refresh)" = "$expected" ]; [ "$(wc -l < "$d/count" | tr -d ' ')" = 5 ]
+touch "$d/systemFailed"; [ "$(run labels refresh)" = "$expected" ]
+[ "$(wc -l < "$d/apkCount" | tr -d ' ')" = 2 ]
+rm "$d/systemFailed"; touch "$d/noPaths"; [ "$(run labels)" = "$expected" ]
+touch "$d/empty"; if run index refresh > "$d/bad"; then exit 1; else [ "$?" -eq 12 ]; fi
+rm "$d/empty"; [ "$(run labels)" = "$expected" ]
+idx=$(run index); digest=$(printf '%s' "$idx" | cut -f2 | sed -n '1p')
+[ "$(run page "$digest" 0)" = "$expected" ]
+if run page "$digest" 1 || run page 'broken' 0 || run page "$digest" 'x'; then exit 1; fi
 echo 'PASS: current-user package catalog, fallback, label cache, update invalidation and retry'

@@ -445,7 +445,26 @@ static void test_game_bypass_grace(void) {
     chat.now_s = 103;
     assert(!cfg.game_bypass_grace && engine_step(&eng, &cfg, &game).want_bypass);
     assert(!engine_step(&eng, &cfg, &chat).want_bypass);
+    assert(cfg.game_bypass_grace_sec == 15);
     cfg.game_bypass_grace = 1;
+    const int durations[] = {1, 15, 37, 300};
+    for (int i = 0; i < 4; ++i) {
+        cp_config_t c = cfg;
+        c.game_bypass_grace_sec = durations[i];
+        engine_input_t other = chat;
+        engine_init(&eng);
+        assert(engine_step(&eng, &c, &game).want_bypass);
+        other.now_s = 103.1;
+        engine_decision_t held = engine_step(&eng, &c, &other);
+        assert(held.game_grace_sec == durations[i] && held.want_bypass);
+        other.fg_pkg = "com.example.next";
+        other.now_s = 103.1 + durations[i] - 0.01;
+        assert(engine_step(&eng, &c, &other).game_grace_sec == 1);
+        other.now_s = 103.1 + durations[i];
+        assert(!engine_step(&eng, &c, &other).want_bypass);
+        assert(!eng.game_grace.target_ma);
+    }
+    engine_init(&eng);
     assert(!engine_step(&eng, &cfg, &chat).want_bypass); /* cannot start from background */
     assert(engine_step(&eng, &cfg, &game).want_bypass);
     engine_decision_t d = engine_step(&eng, &cfg, &chat);
@@ -523,6 +542,27 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     snprintf(sys_p, sizeof(sys_p), "%s/mock_sysfs", tmpdir);
     snprintf(mod_p, sizeof(mod_p), "%s/mock_mod", tmpdir);
 
+    cp_config_t horizons;
+    config_init_defaults(&horizons);
+    assert(horizons.pred_horizon_s == 90);
+    const char *grace_values[] = {"1", "37 # comment", "300", "301", "0", "-10", "oops", "1.5"};
+    const int grace_expected[] = {1, 37, 300, 300, 1, 1, 15, 15};
+    for (size_t i = 0; i < sizeof(grace_values) / sizeof(grace_values[0]); ++i) {
+        char text[96];
+        snprintf(text, sizeof(text), "GAME_BYPASS_GRACE_SEC=%s\n", grace_values[i]);
+        write_str(conf_p, text);
+        assert(config_load_file(&horizons, conf_p) == 0);
+        assert(!horizons.game_bypass_grace && horizons.game_bypass_grace_sec == grace_expected[i]);
+    }
+    const char *values[] = {"45", "120", "300", "999", "1", "oops"};
+    const int expected[] = {45, 120, 300, 300, 15, 90};
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        char text[64];
+        snprintf(text, sizeof(text), "PRED_HORIZON_S=%s\n", values[i]);
+        write_str(conf_p, text);
+        assert(config_load_file(&horizons, conf_p) == 0);
+        assert(horizons.pred_horizon_s == expected[i]);
+    }
     write_str(conf_p, "CHARGE_MODE=thermal # inline comment\nWALL_IDLE=420 # 42.0C\nBAND=3\n");
     write_str(games_p, "com.example.game1\n");
 
@@ -530,6 +570,7 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     config_init_defaults(&cfg);
     assert(config_load_file(&cfg, conf_p) == 0);
     assert(config_load_games(&cfg, games_p) == 0);
+    assert(cfg.pred_horizon_s == 90);
     assert(cfg.wall_idle_deci == 420);
     assert(cfg.band_deci == 3);
     assert(config_is_game_pkg(&cfg, "com.example.game1"));
@@ -540,6 +581,7 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
                       "GAME_POLICY=current\nGAME_MAX_MA=1750\nGAME_BYPASS_GRACE=1\n");
     assert(config_reload_if_changed(&cfg, conf_p, games_p, NULL) & 1);
     assert(cfg.game_policy == GAME_POLICY_CURRENT && cfg.game_max_ma == 1750 && cfg.game_bypass_grace);
+    assert(cfg.game_bypass_grace_sec == 15); /* legacy enabled config */
     assert(cfg.bypass_temp_enable && cfg.bypass_temp_on_deci == 415 && cfg.bypass_temp_off_deci == 385);
     const char *invalid_bands[] = {
         "BYPASS_TEMP_ENABLE=1\nBYPASS_TEMP_OFF=420\n",
@@ -659,6 +701,48 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     read_str(p, rb, sizeof(rb));
     assert(strcmp(rb, "9000000") == 0);
 
+    sensor_snapshot_t source;
+    assert(hal_read_source(&hal, &source) == 0 && source.src == CHG_SRC_WIRED);
+    assert(!source.valid && !source.current_valid && source.wired_readback == -1);
+    assert(hal_finish_sample(&hal, &source) == 0 && source.valid);
+    assert(source.wired_readback == 9000000 && source.wireless_readback == -1);
+
+    /* A failed release must not lift the current ceiling or forget the bypass. */
+    snprintf(hal.bypass_node, sizeof(hal.bypass_node), "%s", sys_p); /* directory: write fails */
+    snprintf(hal.bypass_off_val, sizeof(hal.bypass_off_val), "0");
+    hal.applied_bypass = true;
+    hal.applied_wired_ma = 1200;
+    dec.target_ma = 6000;
+    assert(hal_apply_decision(&hal, &cfg, &sens, &dec, 104, false) != 0);
+    assert(hal.applied_bypass && !strcmp(hal.bypass_result, "disable_failed"));
+    read_str(p, rb, sizeof(rb));
+    assert(!strcmp(rb, "1200000"));
+    dec.target_ma = 1000;
+    assert(hal_apply_decision(&hal, &cfg, &sens, &dec, 105, false) != 0);
+    read_str(p, rb, sizeof(rb));
+    assert(!strcmp(rb, "1000000"));
+    sens.src = CHG_SRC_NONE;
+    hal_apply_decision(&hal, &cfg, &sens, &dec, 106, false);
+    assert(hal.applied_bypass);
+    snprintf(hal.bypass_node, sizeof(hal.bypass_node), "%s", games_p);
+    hal_apply_decision(&hal, &cfg, &sens, &dec, 107, false);
+    assert(!hal.applied_bypass && !strcmp(hal.bypass_result, "disable_ok"));
+
+    /* A quick wake should not reuse the previous 12-second idle cache. */
+    cp_scene_t sc;
+    scene_init(&sc, sys_p);
+    snprintf(p, sizeof(p), "%s/sys/class/backlight/panel0-backlight", sys_p);
+    mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/sys/class/backlight/panel0-backlight/brightness", sys_p);
+    write_str(p, "100");
+    assert(scene_get_screen(&sc, 120, false) == SCREEN_INTERACTIVE);
+    write_str(p, "0");
+    assert(scene_get_screen(&sc, 121, false) == SCREEN_IDLE);
+    write_str(p, "100");
+    assert(scene_get_screen(&sc, 122, false) == SCREEN_INTERACTIVE);
+    assert(unlink(p) == 0);
+    assert(scene_get_screen(&sc, 123, true) == SCREEN_UNKNOWN);
+
     /* Cleanup temp dir */
     char rm_cmd[600];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", tmpdir);
@@ -709,7 +793,62 @@ static void test_scene_focus_parser_and_exec_timeout(void) {
     printf("PASS: scene focus parser (no '}' spin) & exec timeout enforcement (%.2fs)\n", elapsed);
 }
 
+static void test_recovery(void) {
+    cp_config_t cfg;
+    config_init_defaults(&cfg);
+    cfg.wall_screen_on_deci = 435;
+    cfg.max_ma_screen_on = 9000;
+    for (int interval = 1; interval <= 6; interval++) {
+        cp_engine_t e;
+        engine_init(&e);
+        engine_input_t in = {.src=CHG_SRC_WIRED, .screen=SCREEN_INTERACTIVE, .soc=65,
+            .fg_pkg="", .hal_caps=HAL_CAP_WIRED_CURR | HAL_CAP_CHARGE_DISABLE,
+            .hal_wired_max_ma=8250, .temp_deci_c=400};
+        e.thermally_throttled = true;
+        e.thermal_ma = 1000;
+        int previous = 1000, last = -100;
+        for (int t = 0; t <= 210; t += interval) {
+            in.now_s = t;
+            engine_decision_t d = engine_step(&e, &cfg, &in);
+            assert(d.target_ma >= previous && d.target_ma <= 8250);
+            if (t < 50) assert(d.target_ma == 1000);
+            if (d.thermal_step_ma) {
+                int high = previous >= 6000;
+                assert(t - last >= (high ? 12 : 9));
+                assert(d.thermal_step_ma <= (high ? 800 : 1000));
+                last = t;
+            }
+            previous = d.target_ma;
+        }
+        assert(previous == 8250 && !e.thermally_throttled);
+        in.now_s = 215;
+        in.temp_deci_c = cfg.hard_cutoff_deci;
+        engine_decision_t d = engine_step(&e, &cfg, &in);
+        assert(d.state == ARB_HARD_CUTOFF && d.want_charge_stop && d.target_ma == cfg.min_safe_ma);
+    }
+    /* Exact lower-edge margins, with a 3s sampling interval. */
+    const int temps[] = {425, 424, 415, 405};
+    const int rises[] = {0, 400, 750, 1000};
+    const int waits[] = {0, 15, 12, 9};
+    for (int i = 0; i < 4; ++i) {
+        cp_engine_t e;
+        engine_init(&e);
+        e.thermally_throttled = true;
+        e.thermal_ma = 1000;
+        e.last_tighten_s = 60;
+        engine_input_t in = {.src=CHG_SRC_WIRED, .screen=SCREEN_INTERACTIVE, .soc=65,
+            .fg_pkg="", .temp_deci_c=temps[i]};
+        for (int t = 0; t <= 60 + waits[i]; t += 3) {
+            in.now_s = t;
+            engine_decision_t d = engine_step(&e, &cfg, &in);
+            assert(d.thermal_step_ma == (t == 60 + waits[i] ? rises[i] : 0));
+        }
+    }
+    puts("PASS: recovery tiers, cadence, ceiling and hard cutoff");
+}
+
 int main(void) {
+    test_recovery();
     test_night_cross_midnight();
     test_arbitration_priorities();
     test_manual_charge();

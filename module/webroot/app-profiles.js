@@ -172,7 +172,7 @@
     }
     const rulesPath = moddir + "/app-rules.conf";
     let cfg, src, doc, raw, installed, fresh, cats, loading, list, menu, filters, heading, actionStatus;
-    let labels = new Map(), labelsGeneration = 0, nameStatus = "";
+    let labels = new Map(), aliases = new Map(), labelsGeneration = 0, nameStatus = "";
     let page = "menu", detail, busy = false, ready = false, query = "", all = false, limit = 100;
     let stats = {state: "waiting"}, labelsPending;
     function report(next) {
@@ -239,20 +239,52 @@
       const lines = res.stdout.trimEnd().split(/\r?\n/);
       return lines.pop() === "." ? lines : null;
     }
+    const searchKey = s => s.normalize("NFKC").toLowerCase().replace(/[\s\u200b-\u200f\ufeff]+/g, "");
     async function readLabels(generation, refreshNames) {
       if (!installed || !installed.size) return;
-      let rows;
-      try { rows = records(await exec(catalog + (refreshNames ? "labels refresh" : "labels"))); } catch (_) { rows = null; }
+      const found = new Map(), keys = new Map();
+      let error = "bridge", system = 0, apk = 0;
+      try {
+        const res = await exec(catalog + (refreshNames ? "index refresh" : "index"));
+        const index = records(res);
+        if (!index) {
+          error = ({10:"packages", 11:"reader", 12:"empty"})[res?.errno] || "bridge";
+          throw Error(error);
+        }
+        const [tag, digest, size] = (index[0] || "").split("\t");
+        if (tag !== "#index" || !/^[a-f0-9]{64}$/.test(digest) || !/^[1-9]\d{0,5}$/.test(size) || +size > 147457)
+          throw Error("index");
+        for (let start = 0; start < +size; start += 64) {
+          if (generation !== labelsGeneration) return;
+          const rows = records(await exec(catalog + "page " + digest + " " + start));
+          if (!rows || rows.length !== Math.min(64, +size - start)) throw Error("page");
+          for (const line of rows) {
+            const [pkg, raw, extra] = line.split("\t");
+            if (pkg === "#counts") {
+              if (/^\d+$/.test(raw) && /^\d+$/.test(extra)) { system = +raw; apk = +extra; }
+              continue;
+            }
+            const name = raw?.trim();
+            if (extra != null || !installed.has(pkg) || !name || name.length > 160 || /[\x00-\x1f\x7f]/.test(name)) continue;
+            if (!found.has(pkg)) found.set(pkg, name); // launcher before application
+            if (!keys.has(pkg)) keys.set(pkg, new Set());
+            keys.get(pkg).add(searchKey(name));
+          }
+        }
+        error = found.size ? "" : "empty";
+      } catch (_) { /* A truncated transfer is never a complete or cacheable list. */ }
       if (generation !== labelsGeneration) return;
-      const found = new Map();
-      for (const line of rows || []) {
-        const tab = line.indexOf("\t"), pkg = line.slice(0, tab), name = line.slice(tab + 1).trim();
-        if (tab > 0 && installed.has(pkg) && name && name.length <= 160 && !/[\x00-\x1f\x7f]/.test(name)) found.set(pkg, name);
+      if (!error) { labels = found; aliases = keys; }
+      const why = {reader:"系统和离线读取器未正常完成", packages:"无法读取名称所需的名单",
+        bridge:"名称传输失败或不完整", empty:"未获取到有效应用名称"};
+      if (error) {
+        nameStatus = why[error] + "。无法获取名称时可先搜包名，或点「重新读取」。";
+        report({...stats, state:"labels_error", labels:null, labelError:error});
+      } else {
+        nameStatus = `已安装 ${installed.size} 个应用，已读取 ${labels.size} 个名称。` +
+          (labels.size < installed.size ? "无法获取名称的条目可按包名搜索。" : "");
+        report({...stats, state:"ready", labels:labels.size, systemLabels:system, apkLabels:apk});
       }
-      labels = found;
-      report({...stats, state: rows ? "ready" : "labels_error", labels: rows ? labels.size : null});
-      nameStatus = "已安装 " + installed.size + " 个应用，已读取 " + labels.size + " 个名称。" +
-        (labels.size < installed.size ? "无法获取名称的条目可按包名搜索。" : "");
       if (page === "menu" || page === "apps") drawList();
       else if (page === "detail" && detail.scope === "app") heading.textContent = (labels.get(detail.name) || detail.name) + " · 应用规则";
     }
@@ -280,11 +312,11 @@
           const packages = records(pm);
           installed = packages && new Set(packages.filter(s => s.startsWith("package:")).map(s => s.slice(8).trim()).filter(s => packageName.test(s)));
           if (!installed?.size) installed = null;
-          labels = new Map(); nameStatus = installed ? "已读取 " + installed.size + " 个已安装应用，正在读取名称；现在可先按包名搜索。" : "";
+          labels = new Map(); aliases = new Map(); nameStatus = installed ? "已读取 " + installed.size + " 个已安装应用，正在读取名称；现在可先按包名搜索。" : "";
           if (!installed) all = true;
           ready = true; page = "menu"; detail = null;
-          render(); status(installed ? "名单已读取" : "读取已安装应用失败；已显示全部名单，可重试");
           report({...counts(), state: installed ? "labels" : "packages_error"});
+          render(); status(installed ? "名单已读取" : "读取已安装应用失败；已显示全部名单，可重试");
           labelsPending = readLabels(generation, refreshNames);
           return true;
         } catch (err) {
@@ -305,17 +337,17 @@
       });
     }
     function drawList() {
-      const q = query.trim().toLowerCase(), searching = q.length > 0;
+      const q = searchKey(query), searching = q.length > 0;
       if (menu) menu.hidden = searching;
       id("info").hidden = page !== "menu" || searching;
       filters.hidden = page === "menu" && !searching;
       list.replaceChildren();
       if (filters.hidden) return;
       const matches = [...knownApps()].filter(pkg => (all || installed?.has(pkg)) &&
-        (pkg.toLowerCase().includes(q) || labels.get(pkg)?.toLowerCase().includes(q)));
+        (pkg.toLowerCase().includes(q) || (aliases.has(pkg) && [...aliases.get(pkg)].some(n => n.includes(q)))));
       matches.sort((a, b) => (labels.get(a) || a).localeCompare(labels.get(b) || b) || a.localeCompare(b));
       if (nameStatus) list.append(el("p", nameStatus, "q-sub"));
-      if (!matches.length) list.append(el("p", nameStatus.includes("正在读取名称") ? "暂未匹配，名称读完会自动更新结果。" : "没有匹配的应用。可试试包名，或切换名单范围。", "q-sub"));
+      if (!matches.length && stats.state !== "labels_error") list.append(el("p", nameStatus.includes("正在读取名称") ? "暂未匹配，名称读完会自动更新结果。" : "没有匹配的应用。可试试包名，或切换名单范围。", "q-sub"));
       for (const pkg of matches.slice(0, limit)) {
         const row = el("div", undefined, "ap-row"), info = el("div");
         const rule = doc.app.get(pkg) || {}, entry = src.get(pkg), cat = rule.CATEGORY || candidate(pkg, src, cats);

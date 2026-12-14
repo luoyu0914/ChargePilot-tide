@@ -125,6 +125,12 @@ class TestLabels(unittest.TestCase):
                                     text=True, capture_output=True, check=True)
             self.assertEqual(result.stdout, 'large.game\tA B C D\nliteral\tA B C D\nzh.cn\t简体\nzh.split\t中文\nplain\tDefault\n.\n')
             self.assertEqual(result.stderr, '')
+            # The desktop JVM has no framework. Even in --system mode it must
+            # still read APKs, reject invalid names and report the right source.
+            system = subprocess.run(['java', '-cp', d, 'AppLabels', '--system', '0'],
+                                    input=record(zh, 'example.maps')+'\npackage:unknown.path\n',
+                                    text=True, capture_output=True, check=True)
+            self.assertEqual(system.stdout, 'example.maps\t简体\n#counts\t0\t1\n.\n')
 
     def test_artifact(self):
         with zipfile.ZipFile(HERE/'../../module/bin/app-labels.jar') as jar:
@@ -133,6 +139,9 @@ class TestLabels(unittest.TestCase):
             self.assertTrue(dex.startswith(b'dex\n'))
             self.assertEqual(dex[12:32], hashlib.sha1(dex[32:]).digest())
             self.assertIn(b'LAppLabels;', dex)
+            self.assertIn(b'LAppLabels$SystemLabels;', dex)
+            self.assertIn(b'getApplicationLabel', dex)
+            self.assertIn(b'queryIntentActivities', dex)
 
 
 if __name__ == '__main__':

@@ -1,11 +1,20 @@
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
-/** Standalone, read-only APK reader. No Android framework classes are loaded. */
+/** Read application and launcher labels for the supplied packages, with offline APK fallback. */
 public final class AppLabels {
     private static final int MANIFEST_MAX = 2 << 20, TABLE_MAX = 32 << 20;
     private static final String ANDROID = "http://schemas.android.com/apk/res/android";
@@ -218,17 +227,127 @@ public final class AppLabels {
         }
         return best.text;
     }
-    private static void line(String s, Writer out) throws IOException {
-        if (!s.startsWith("package:/")) return;
-        int eq = s.lastIndexOf('='); if (eq < 9) return;
-        String pkg = s.substring(eq+1), path = s.substring(8,eq);
-        if (pkg.length() > 255 || !PACKAGE.matcher(pkg).matches() || !path.endsWith(".apk")) return;
-        for (int i = 0; i < path.length(); i++) if (Character.isISOControl(path.charAt(i))) return;
-        String name;
-        try { name = label(new File(path)); } catch (IOException | RuntimeException badApk) { return; }
-        if (name != null && !name.isEmpty()) { out.write(pkg); out.write('\t'); out.write(name); out.write('\n'); }
+    /** Android framework access is optional: the offline reader runs on a plain JVM too. */
+    static final class SystemLabels {
+        private final Object pm;
+        private final Method info, appLabel, launcherLabel;
+        private final Map<String, List<Object>> launchers = new HashMap<>();
+
+        SystemLabels(int user) throws ReflectiveOperationException {
+            Class<?> looper = Class.forName("android.os.Looper");
+            if (looper.getMethod("getMainLooper").invoke(null) == null)
+                looper.getMethod("prepareMainLooper").invoke(null);
+            // app_process has no Activity or Application. Obtain a framework Context,
+            // without loading any code from the packages whose names we read.
+            Class<?> thread = Class.forName("android.app.ActivityThread");
+            Object owner = thread.getMethod("systemMain").invoke(null);
+            Class<?> context = Class.forName("android.content.Context");
+            Object ctx = thread.getMethod("getSystemContext").invoke(owner);
+            int myUser = (Integer) Class.forName("android.os.UserHandle").getMethod("myUserId").invoke(null);
+            if (user != myUser) {
+                Class<?> handle = Class.forName("android.os.UserHandle");
+                Object target = handle.getMethod("of", int.class).invoke(null, user);
+                ctx = context.getMethod("createContextAsUser", handle, int.class).invoke(ctx, target, 0);
+            }
+            pm = context.getMethod("getPackageManager").invoke(ctx);
+            Class<?> manager = Class.forName("android.content.pm.PackageManager");
+            Class<?> ai = Class.forName("android.content.pm.ApplicationInfo");
+            info = manager.getMethod("getApplicationInfo", String.class, int.class);
+            appLabel = manager.getMethod("getApplicationLabel", ai);
+            launcherLabel = Class.forName("android.content.pm.ResolveInfo").getMethod("loadLabel", manager);
+        }
+
+        void loadLaunchers(Set<String> packages) {
+            if (packages.isEmpty()) return;
+            try {
+                Class<?> intent = Class.forName("android.content.Intent");
+                Object query = intent.getConstructor(String.class).newInstance("android.intent.action.MAIN");
+                intent.getMethod("addCategory", String.class).invoke(query, "android.intent.category.LAUNCHER");
+                if (packages.size() == 1)
+                    intent.getMethod("setPackage", String.class).invoke(query, packages.iterator().next());
+                Class<?> manager = Class.forName("android.content.pm.PackageManager");
+                List<?> entries = (List<?>) manager.getMethod("queryIntentActivities", intent, int.class).invoke(pm, query, 0);
+                Field activity = Class.forName("android.content.pm.ResolveInfo").getField("activityInfo");
+                Field name = Class.forName("android.content.pm.PackageItemInfo").getField("packageName");
+                for (Object entry : entries) {
+                    Object item = activity.get(entry);
+                    if (item == null) continue;
+                    String pkg = (String) name.get(item);
+                    if (!packages.contains(pkg)) continue;
+                    List<Object> list = launchers.get(pkg);
+                    if (list == null) launchers.put(pkg, list = new ArrayList<>());
+                    if (list.size() < 8) list.add(entry);
+                }
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+                // Some ROMs allow application labels, but not launcher queries.
+            }
+        }
+
+        private void add(Set<String> result, String pkg, Object value) {
+            if (!(value instanceof CharSequence)) return;
+            String name = clean(value.toString());
+            if (!name.isEmpty() && !name.equals(pkg)) result.add(name);
+        }
+
+        Set<String> names(String pkg) {
+            Set<String> result = new LinkedHashSet<>();
+            List<Object> entries = launchers.get(pkg);
+            if (entries != null) for (Object entry : entries) {
+                try { add(result, pkg, launcherLabel.invoke(entry, pm)); }
+                catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {}
+            }
+            try { add(result, pkg, appLabel.invoke(pm, info.invoke(pm, pkg, 0))); }
+            catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {}
+            return result;
+        }
+    }
+
+    private static void record(String s, Map<String, String> packages) {
+        if (!s.startsWith("package:")) return;
+        int eq = s.lastIndexOf('=');
+        String pkg = eq < 0 ? s.substring(8) : s.substring(eq + 1);
+        if (pkg.length() > 255 || !PACKAGE.matcher(pkg).matches()) return;
+        String path = "";
+        if (eq >= 0) {
+            if (!s.startsWith("package:/") || eq < 9) return;
+            path = s.substring(8, eq);
+            if (!path.endsWith(".apk")) return;
+            for (int i = 0; i < path.length(); i++) if (Character.isISOControl(path.charAt(i))) return;
+        }
+        if (packages.size() < 16384) packages.put(pkg, path);
+    }
+
+    private static void resolve(String[] args, Map<String, String> packages, Writer out) throws IOException {
+        SystemLabels android = null;
+        if (args.length == 2 && "--system".equals(args[0])) {
+            try {
+                android = new SystemLabels(Integer.parseInt(args[1]));
+                android.loadLaunchers(packages.keySet());
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+                android = null;
+            }
+        }
+        int systemCount = 0, apkCount = 0;
+        for (Map.Entry<String,String> entry : packages.entrySet()) {
+            String pkg = entry.getKey();
+            Set<String> names = android == null ? new LinkedHashSet<String>() : android.names(pkg);
+            if (!names.isEmpty()) systemCount++;
+            else if (!entry.getValue().isEmpty()) {
+                try {
+                    String name = label(new File(entry.getValue()));
+                    if (name != null && !name.isEmpty() && !pkg.equals(name)) {
+                        names.add(name); apkCount++;
+                    }
+                } catch (IOException | RuntimeException badApk) { /* keep the package searchable */ }
+            }
+            for (String name : names) {
+                out.write(pkg); out.write('\t'); out.write(name); out.write('\n');
+            }
+        }
+        if (args.length > 0) out.write("#counts\t" + systemCount + "\t" + apkCount + "\n");
     }
     public static void main(String[] args) throws IOException {
+        Map<String, String> packages = new LinkedHashMap<>();
         Reader in = new BufferedReader(new InputStreamReader(System.in,StandardCharsets.UTF_8));
         Writer out = new BufferedWriter(new OutputStreamWriter(System.out,StandardCharsets.UTF_8));
         StringBuilder s = new StringBuilder(); boolean overflow = false;
@@ -237,12 +356,13 @@ public final class AppLabels {
             if (ch == '\n' || ch == -1) {
                 if (!overflow) {
                     int n = s.length(); if (n > 0 && s.charAt(n-1) == '\r') s.setLength(n-1);
-                    line(s.toString(),out);
+                    record(s.toString(),packages);
                 }
                 if (ch == -1) break;
                 s.setLength(0); overflow = false;
             } else if (s.length() < 8192) s.append((char)ch); else overflow = true;
         }
+        resolve(args, packages, out);
         out.write(".\n"); out.flush();
     }
 }

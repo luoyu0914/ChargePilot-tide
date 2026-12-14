@@ -28,6 +28,7 @@ typedef struct {
     double span_s;
     double slope_c_per_min;
     double pred_temp_c;
+    double control_temp_c; /* weighted temperature for daily control only */
     int pred_temp_deci_c;
     pred_signal_t signal;
 } pred_result_t;

@@ -660,7 +660,7 @@ bool hal_has_writable_control(const cp_hal_t *hal) {
     return (hal->caps != HAL_CAP_NONE);
 }
 
-int hal_read_sensors(cp_hal_t *hal, sensor_snapshot_t *out) {
+int hal_read_source(cp_hal_t *hal, sensor_snapshot_t *out) {
     if (!hal || !out) return -1;
     memset(out, 0, sizeof(*out));
     out->wired_readback = -1;
@@ -697,6 +697,17 @@ int hal_read_sensors(cp_hal_t *hal, sensor_snapshot_t *out) {
         }
     }
 
+    return 0;
+}
+
+int hal_read_sensors(cp_hal_t *hal, sensor_snapshot_t *out) {
+    if (hal_read_source(hal, out) != 0) return -1;
+    return hal_finish_sample(hal, out);
+}
+
+int hal_finish_sample(cp_hal_t *hal, sensor_snapshot_t *out) {
+    if (!hal || !out) return -1;
+    char p[CP_MAX_PATH];
     /* Temperature (deci-Celsius) */
     long temp_raw = 0;
     join_sysfs_path(hal, "/sys/class/power_supply/battery/temp", p, sizeof(p));
@@ -766,11 +777,11 @@ int hal_read_sensors(cp_hal_t *hal, sensor_snapshot_t *out) {
         snprintf(out->protocol, sizeof(out->protocol), "None");
     }
 
-    if (hal->wired_node[0]) {
+    if (out->src == CHG_SRC_WIRED && hal->wired_node[0]) {
         long rb = 0;
         if (read_long_file(hal->wired_node, &rb) == 0) out->wired_readback = rb;
     }
-    if (hal->wireless_node[0]) {
+    if (out->src == CHG_SRC_WIRELESS && hal->wireless_node[0]) {
         long rb = 0;
         if (read_long_file(hal->wireless_node, &rb) == 0) out->wireless_readback = rb;
     }
@@ -868,9 +879,8 @@ int hal_apply_decision(cp_hal_t *hal, const cp_config_t *cfg, const sensor_snaps
     if (effective_dry_run) return 0;
 
     if (sens->src == CHG_SRC_NONE || dec->state == ARB_UNPLUGGED) {
-        if (hal->touched_hardware) {
-            hal_restore_defaults(hal, false);
-        }
+        /* Retry a failed release on subsequent disconnected samples. */
+        hal_restore_defaults(hal, false);
         return 0;
     }
 
@@ -896,8 +906,14 @@ int hal_apply_decision(cp_hal_t *hal, const cp_config_t *cfg, const sensor_snaps
         }
         return rc;
     }
-    if (hal->applied_bypass) {
-        rc |= apply_bypass_state(hal, false, now_s);
+    if (hal->applied_bypass && apply_bypass_state(hal, false, now_s) != 0) {
+        /* Do not raise the wired limit until the bypass release succeeds.
+         * Still apply a lower cap or an independent wireless limit. */
+        int limit = dec->target_ma;
+        if (sens->src == CHG_SRC_WIRED && hal->applied_wired_ma > 0 && limit > hal->applied_wired_ma)
+            limit = hal->applied_wired_ma;
+        if (limit > 0) apply_current_limit(hal, sens, limit);
+        return -1;
     }
 
     /* 3. Apply wired/wireless current limit */

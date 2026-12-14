@@ -31,6 +31,8 @@ if [ ! -f "$OLD_MOD/module.prop" ] || [ -f "$OLD_MOD/runtime/fresh-app-defaults"
   : > "$MODPATH/runtime/fresh-app-defaults" || abort "! Cannot preserve app defaults"
 fi
 set_perm_recursive "$MODPATH" 0 0 0755 0644
+# Android ART may reject dynamically loaded code that is writable.
+set_perm "$MODPATH/bin/app-labels.jar" 0 0 0444
 set_perm "$MODPATH/bin/charged" 0 0 0755
 set_perm "$MODPATH/bin/app-sync-parser" 0 0 0755
 set_perm "$MODPATH/app-sync.sh" 0 0 0755

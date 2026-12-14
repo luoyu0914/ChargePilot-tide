@@ -237,6 +237,8 @@ int main(int argc, char **argv) {
     engine_report_session(&last_dec, NULL);
     snprintf(last_sens.status, sizeof(last_sens.status), "Unknown");
     snprintf(last_sens.protocol, sizeof(last_sens.protocol), "None");
+    double last_full_s = -1000.0;
+    bool sample_failed = false;
     bool prev_effective_dry_run = (cfg.dry_run != 0) || auto_dry_run;
 
     while (!g_stop) {
@@ -281,14 +283,30 @@ int main(int argc, char **argv) {
         charge_action_t request = take_charge_request(request_path, claimed_path);
         double now_s = scene_monotonic_sec();
         sensor_snapshot_t sens;
-        if (hal_read_sensors(&hal, &sens) != 0 || !sens.valid) {
+        int source_rc = hal_read_source(&hal, &sens);
+        /* Keep the original plug detection cadence. When steadily unplugged,
+         * combine expensive battery reads and writes into a <=45s heartbeat.
+         * Never skip a transition, an outstanding restore or a session timer. */
+        if (!run_once && !source_rc && sens.src == CHG_SRC_NONE &&
+            last_sens.valid && last_sens.src == CHG_SRC_NONE && !sample_failed &&
+            !engine_session_active(&session) && !hal.touched_hardware &&
+            !hal.applied_bypass && !hal.applied_stop && !reloaded && !want_reprobe &&
+            request == CHARGE_NO_ACTION && now_s >= last_full_s &&
+            now_s - last_full_s + cfg.unplug_poll_sec <= 45.5) {
+            take_session_request(session_path, session_claimed, false, &session);
+            sleep_interruptible(cfg.unplug_poll_sec);
+            continue;
+        }
+        if (source_rc || hal_finish_sample(&hal, &sens) != 0 || !sens.valid) {
             take_session_request(session_path, session_claimed, false, &session);
             /* Invalid samples interrupt evidence of a continuous disconnect. */
             session_unplug_since_s = -1.0;
             /* An invalid sample is not an unplug event. Keep the session latches
              * and last applied controls until a valid sample lets us arbitrate. */
-            telemetry_log(&tel, "WARN", "sensor read failed; retaining charging session");
+            if (!sample_failed) telemetry_log(&tel, "WARN", "sensor read failed; retaining charging session");
+            sample_failed = true;
             engine.game_grace = (game_grace_t){0};
+            predictor_reset(&engine.predictor);
             engine_decision_t unavailable = last_dec;
             unavailable.game_grace_sec = 0;
             engine_report_session(&unavailable, &session);
@@ -298,10 +316,13 @@ int main(int argc, char **argv) {
                      "sensor_missing_last_sample_shown" : "request_rejected_sensor_missing");
             telemetry_write_status(&tel, true, auto_dry_run, &cfg, &cfg, &hal, &last_sens, &unavailable, SCREEN_UNKNOWN, "");
             if (run_once) break;
-            sleep_interruptible(engine_session_active(&session) ? 1 : cfg.poll_sec);
+            int retry_s = sens.src == CHG_SRC_NONE && !hal.touched_hardware ? cfg.unplug_poll_sec : cfg.poll_sec;
+            sleep_interruptible(engine_session_active(&session) ? 1 : retry_s);
             continue;
         }
 
+        bool recovered = sample_failed;
+        sample_failed = false;
         bool plugged = sens.src == CHG_SRC_WIRED || sens.src == CHG_SRC_WIRELESS;
         /* Check the deadline before resetting on a reconnect sample. */
         if (session_unplug_since_s >= 0.0 && now_s - session_unplug_since_s >= 10.0)
@@ -318,9 +339,13 @@ int main(int argc, char **argv) {
                           engine_session_active(&session) ? "updated" : "cleared");
         }
 
-        if (policy) {
+        bool refresh_scene = recovered || reloaded || want_reprobe || !last_sens.valid || last_sens.src != sens.src;
+        if (plugged && policy) {
             int rc = app_policy_reload(policy);
-            if (rc > 0) engine.game_grace = (game_grace_t){0};
+            if (rc > 0) {
+                engine.game_grace = (game_grace_t){0};
+                refresh_scene = true;
+            }
             if (rc < 0 && !profile_read_failed)
                 telemetry_log(&tel, "WARN", "app profile reload rejected; keeping last valid rules");
             profile_read_failed = rc < 0;
@@ -328,12 +353,16 @@ int main(int argc, char **argv) {
         screen_state_t scr = SCREEN_UNKNOWN;
         const char *fg_pkg = "";
         if (sens.src != CHG_SRC_NONE) {
-            scr = scene_get_screen(&scene, now_s);
+            /* Avoid an extra dumpsys power every second during long holds.
+             * Check backlight every tick; refresh wakefulness at most 3s apart. */
+            bool game_watch = engine.game_grace.target_ma > 0;
+            bool refresh_power = refresh_scene || (game_watch && now_s - scene.last_screen_check_s >= 3.0);
+            scr = scene_get_screen(&scene, now_s, refresh_power);
             bool need_fg = scr == SCREEN_INTERACTIVE &&
                            ((policy && app_policy_has_entries(policy)) || cfg.games_count > 0);
-            /* During game bypass only, do not let the normal 8s focus cache
-             * hide a return to the game near the expiration boundary. */
-            fg_pkg = scene_get_fg_pkg(&scene, now_s, need_fg, engine.game_grace.target_ma > 0);
+            /* Neither reloading rules nor switching apps during a hold should
+             * re-arm the timer from an old cached foreground game. */
+            fg_pkg = scene_get_fg_pkg(&scene, now_s, need_fg, refresh_scene || game_watch);
         } else {
             scene_get_fg_pkg(&scene, now_s, false, false);
         }
@@ -356,8 +385,8 @@ int main(int argc, char **argv) {
         engine_input_t in;
         memset(&in, 0, sizeof(in));
         in.charge_request = effective_dry_run ? CHARGE_NO_ACTION : request;
-        in.now_s = cfg.game_bypass_grace ? scene_monotonic_sec() : now_s; /* focus probe may block */
-        in.local_min_of_day = scene_get_local_min_of_day(&scene);
+        in.now_s = scene_monotonic_sec(); /* focus probe may block */
+        in.local_min_of_day = plugged ? scene_get_local_min_of_day(&scene) : 0;
         in.src = sens.src;
         in.temp_deci_c = sens.temp_deci_c;
         in.soc = sens.soc;
@@ -369,7 +398,8 @@ int main(int argc, char **argv) {
         in.app_is_game = !strcmp(profile.category, "game");
         in.block_game_grace = profile.block_game_grace ||
                               (profile.block_pseudo_grace && !(hal.caps & HAL_CAP_TRUE_BYPASS));
-        in.bypass_applied = !effective_dry_run && hal.applied_bypass && !hal.applied_stop;
+        in.bypass_applied = !effective_dry_run && hal.applied_bypass && !hal.applied_stop &&
+                            (!hal.bypass_result || strcmp(hal.bypass_result, "enable_failed") != 0);
         in.app_allow_pseudo = profile.allow_pseudo;
         in.app_managed = profile.managed;
         in.app_explicit_cc_skip = profile.explicit_cc_skip;
@@ -388,13 +418,17 @@ int main(int argc, char **argv) {
             snprintf(dec.reason, sizeof(dec.reason), "%s_%s_retry", arb_state_name(dec.state),
                      dec.want_charge_stop ? "stop_failed" : "resume_failed");
             dec.state = dec.want_charge_stop ? ARB_STOP_RETRY : ARB_RESUME_RETRY;
-        } else if (!effective_dry_run && dec.want_bypass && (hal.caps & HAL_CAP_TRUE_BYPASS) && !hal.applied_bypass) {
+        } else if (!effective_dry_run && !dec.want_charge_stop && !dec.want_bypass && hal.applied_bypass) {
+            snprintf(dec.reason, sizeof(dec.reason), "bypass_disable_failed_retry");
+            dec.state = ARB_BYPASS_RETRY;
+        } else if (!effective_dry_run && dec.want_bypass && (hal.caps & (HAL_CAP_TRUE_BYPASS | HAL_CAP_PSEUDO_BYPASS)) && !hal.applied_bypass) {
             snprintf(dec.reason, sizeof(dec.reason), "%s_enable_failed_retry", arb_state_name(dec.state));
             dec.state = ARB_BYPASS_RETRY; /* Keep the request; HAL retries next poll. */
         }
 
-        telemetry_write_status(&tel, true, auto_dry_run, &cfg, effective, &hal, &sens, &dec, scr, fg_pkg);
-        if ((sens.valid && (sens.src != CHG_SRC_NONE || sens.current_valid)) || run_once) {
+        int written = telemetry_write_status(&tel, true, auto_dry_run, &cfg, effective, &hal, &sens, &dec, scr, fg_pkg);
+        last_full_s = written == 0 ? now_s : -1000.0;
+        if (plugged || (sens.current_valid && session_unplug_since_s < 0) || run_once) {
             telemetry_append_history(&tel, &sens, &dec);
         }
 
@@ -403,7 +437,11 @@ int main(int argc, char **argv) {
 
         if (run_once) break;
         int wait_s = (sens.src == CHG_SRC_NONE) ? cfg.unplug_poll_sec : cfg.poll_sec;
+        /* Recovery needs at least eight samples in the last minute, even
+         * when a long poll interval was configured. */
+        if (engine.thermally_throttled && wait_s > 6) wait_s = 6;
         if (engine.game_grace.target_ma && wait_s > 3) wait_s = 3;
+        if (dec.state == ARB_BYPASS_RETRY && wait_s > 3) wait_s = 3;
         if ((session_unplug_since_s >= 0.0 || dec.game_grace_sec > 0) && wait_s > 1) wait_s = 1;
         sleep_interruptible(wait_s);
     }

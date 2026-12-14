@@ -90,7 +90,7 @@ void config_init_defaults(cp_config_t *cfg) {
     cfg->wall_screen_on_deci = 400;
     cfg->wall_wireless_deci = 0;
     cfg->band_deci = 10;
-    cfg->pred_horizon_s = 45;
+    cfg->pred_horizon_s = 90;
     cfg->hard_cutoff_deci = 470;
 
     cfg->max_ma_wired = 12000;
@@ -103,6 +103,7 @@ void config_init_defaults(cp_config_t *cfg) {
     cfg->bypass_manual = 0;
     cfg->bypass_auto_game = 1;
     cfg->game_bypass_grace = 0;
+    cfg->game_bypass_grace_sec = 15;
     cfg->game_policy = GAME_POLICY_BYPASS;
     cfg->game_max_ma = 2000;
     cfg->bypass_temp_enable = 0;
@@ -220,7 +221,7 @@ int config_load_file(cp_config_t *cfg, const char *conf_path) {
         } else if (strcmp(key, "BAND") == 0) {
             cfg->band_deci = parse_int_clamped(val, cfg->band_deci, 3, 50);
         } else if (strcmp(key, "PRED_HORIZON_S") == 0) {
-            cfg->pred_horizon_s = parse_int_clamped(val, cfg->pred_horizon_s, 15, 120);
+            cfg->pred_horizon_s = parse_int_clamped(val, cfg->pred_horizon_s, 15, 300);
         } else if (strcmp(key, "HARD_CUTOFF_TEMP") == 0) {
             cfg->hard_cutoff_deci = parse_int_clamped(val, cfg->hard_cutoff_deci, 400, 550);
         } else if (strcmp(key, "MAX_MA_WIRED") == 0) {
@@ -241,6 +242,8 @@ int config_load_file(cp_config_t *cfg, const char *conf_path) {
             cfg->bypass_auto_game = parse_int_clamped(val, cfg->bypass_auto_game, 0, 1);
         } else if (strcmp(key, "GAME_BYPASS_GRACE") == 0) {
             cfg->game_bypass_grace = strcmp(val, "1") == 0;
+        } else if (strcmp(key, "GAME_BYPASS_GRACE_SEC") == 0) {
+            cfg->game_bypass_grace_sec = parse_int_clamped(val, 15, 1, 300);
         } else if (strcmp(key, "GAME_POLICY") == 0) {
             cfg->game_policy = strcmp(val, "current") == 0 ? GAME_POLICY_CURRENT : GAME_POLICY_BYPASS;
         } else if (strcmp(key, "GAME_MAX_MA") == 0) {

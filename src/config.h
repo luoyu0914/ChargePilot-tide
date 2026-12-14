@@ -18,7 +18,7 @@ typedef struct {
     int wall_screen_on_deci;
     int wall_wireless_deci; /* 0 = follow idle/screen wall */
     int band_deci;          /* min 3 (0.3 degC) */
-    int pred_horizon_s;     /* forecast horizon in seconds, default 45 */
+    int pred_horizon_s;     /* forecast horizon in seconds, 15..300, default 90 */
     int hard_cutoff_deci;   /* default 470 (47.0 degC) */
 
     /* Current limits (mA) */
@@ -32,7 +32,8 @@ typedef struct {
     /* Bypass settings */
     int bypass_manual;
     int bypass_auto_game;
-    int game_bypass_grace; /* 15 seconds after foreground loss, opt-in */
+    int game_bypass_grace; /* opt-in */
+    int game_bypass_grace_sec; /* 1..300, default 15 */
     game_policy_t game_policy;
     int game_max_ma;
     int bypass_temp_enable;

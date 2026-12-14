@@ -123,16 +123,19 @@ sed "s@^OLD_MOD=.*@OLD_MOD='$d/old'@" "$root/module/customize.sh" > "$d/customiz
 install_fixture() (
   MODPATH=$d/new
   mkdir -p "$MODPATH"
-  cp "$root/module/module.prop" "$MODPATH/"
+  cp "$root/module/module.prop" "$root/module/config.conf" "$MODPATH/"
   ui_print() { :; }; getprop() { :; }; set_perm() { :; }; set_perm_recursive() { :; }
   abort() { fail "$*"; }
   . "$d/customize.sh"
 )
 install_fixture; [ -f "$d/new/runtime/fresh-app-defaults" ] || fail 'missing fresh defaults'
+grep -qx 'PRED_HORIZON_S=90' "$d/new/config.conf" || fail 'wrong default horizon'
 mv "$d/new" "$d/old"
+printf 'PRED_HORIZON_S=120\nWALL_IDLE=450\n' > "$d/old/config.conf"
 cp "$cache" "$d/old/runtime/cloud-apps.tsv"; cp "$mod/app-rules.conf" "$d/old/"
 echo obsolete > "$d/old/runtime/service.pid"
 install_fixture; [ -f "$d/new/runtime/fresh-app-defaults" ] || fail 'lost fresh defaults'
+cmp "$d/old/config.conf" "$d/new/config.conf" || fail 'overwrote existing horizon'
 cmp "$cache" "$d/new/runtime/cloud-apps.tsv"; cmp "$mod/app-rules.conf" "$d/new/app-rules.conf"
 [ ! -e "$d/new/runtime/service.pid" ] || fail 'copied transient state'
 rm -rf "$d/new"; rm "$d/old/runtime/fresh-app-defaults"; install_fixture

@@ -125,7 +125,7 @@ static screen_state_t probe_backlight_screen(const cp_scene_t *sc) {
     return SCREEN_UNKNOWN;
 }
 
-screen_state_t scene_get_screen(cp_scene_t *sc, double now_s) {
+screen_state_t scene_get_screen(cp_scene_t *sc, double now_s, bool refresh) {
     if (!sc) return SCREEN_UNKNOWN;
 
     /* Mock hooks for deterministic closed-loop testing */
@@ -148,10 +148,11 @@ screen_state_t scene_get_screen(cp_scene_t *sc, double now_s) {
     screen_state_t bl = probe_backlight_screen(sc);
     if (bl == SCREEN_IDLE) {
         sc->last_screen = SCREEN_IDLE;
+        sc->last_screen_check_s = -1000.0; /* Recheck power immediately on wake. */
         return SCREEN_IDLE;
     }
 
-    if ((now_s - sc->last_screen_check_s) < 12.0 && sc->last_screen != SCREEN_UNKNOWN) {
+    if (!refresh && (now_s - sc->last_screen_check_s) < 12.0 && sc->last_screen != SCREEN_UNKNOWN) {
         return sc->last_screen;
     }
     sc->last_screen_check_s = now_s;
@@ -177,6 +178,7 @@ screen_state_t scene_get_screen(cp_scene_t *sc, double now_s) {
         return bl;
     }
 
+    if (refresh) sc->last_screen = SCREEN_UNKNOWN;
     return sc->last_screen;
 }
 

@@ -116,7 +116,41 @@ static void test_synthetic_scenarios(void) {
     printf("PASS: synthetic predictor scenarios (rising, falling, cool_stable, upper_flat, narrow_band)\n");
 }
 
+static void test_control_temperature(void) {
+    cp_predictor_t p = {0};
+    for (int i = 0; i <= 12; i++) predictor_push(&p, i * 5, 408 + i);
+    pred_result_t r = predictor_evaluate(&p, 420, 10, 0);
+    assert(fabs(r.pred_temp_c - 43.8) < 1e-8);
+    assert(fabs(r.control_temp_c - 42.9) < 1e-8);
+    assert(r.signal == PRED_HOLD); /* Raw prediction alone crosses 43. */
+    r = predictor_evaluate(&p, 420, 10, 120);
+    assert(fabs(r.pred_temp_c - 44.4) < 1e-8);
+    assert(fabs(r.control_temp_c - (42 + 2.4 * 3 / 7)) < 1e-8);
+    assert(r.signal == PRED_TIGHTEN_FORECAST);
+    r = predictor_evaluate(&p, 430, 10, 300);
+    assert(fabs(r.pred_temp_c - 48) < 1e-8);
+    assert(fabs(r.control_temp_c - (42 + 6.0 * 3 / 13)) < 1e-8);
+    assert(r.signal == PRED_HOLD);
+    predictor_push(&p, 125, 391);
+    r = predictor_evaluate(&p, 420, 10, 90);
+    assert(!r.valid_trend && r.control_temp_c == 39.1 && r.signal == PRED_HOLD);
+    predictor_reset(&p);
+    for (int i = 0; i <= 20; i++) predictor_push(&p, i * 3, 411 - i);
+    r = predictor_evaluate(&p, 420, 10, 300);
+    assert(r.control_temp_c == 39.1 && r.signal == PRED_RELAX_CANDIDATE);
+    predictor_push(&p, 63, 393);
+    r = predictor_evaluate(&p, 420, 10, 90);
+    assert(r.slope_c_per_min < 0 && r.signal == PRED_HOLD);
+    predictor_reset(&p);
+    for (int i = 0; i < 100; ++i) {
+        predictor_push(&p, i * 3, 420 + i % 3 - 1);
+        assert(predictor_evaluate(&p, 420, 3, 300).signal == PRED_HOLD);
+    }
+    puts("PASS: horizon weighting, cold start, cooling, rebound and noise");
+}
+
 int main(int argc, char **argv) {
+    test_control_temperature();
     const char *csv = (argc > 1) ? argv[1] : "tests/fixtures/warsaw_oem_replay.csv";
     test_warsaw_oem_replay(csv);
     test_synthetic_scenarios();

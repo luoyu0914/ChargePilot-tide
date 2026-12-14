@@ -53,7 +53,7 @@ pred_result_t predictor_evaluate(const cp_predictor_t *p, int wall_deci_c, int b
         return res;
     }
 
-    if (horizon_s <= 0) horizon_s = 45;
+    if (horizon_s <= 0) horizon_s = 90;
     if (band_deci_c < 3) band_deci_c = 3;
 
     int n = p->count;
@@ -79,15 +79,25 @@ pred_result_t predictor_evaluate(const cp_predictor_t *p, int wall_deci_c, int b
     double upper = (double)(wall_deci_c + band_deci_c);
     double lower = (double)(wall_deci_c - band_deci_c);
 
-    /*
-     * Decision rules aligned with baseline predictor:
-     * -0.02 deciC/s == -0.12 C/min; +0.02 deciC/s == +0.12 C/min
-     */
+    /* A long linear extrapolation magnifies transient spikes. Keep the raw
+     * forecast visible, but taper its weight beyond the default horizon. */
+    double weight = horizon_s <= 90 ? 0.5 : 90.0 / (90.0 + horizon_s);
+    double control = latest + weight * (pred_deci - latest);
+    res.control_temp_c = control / 10.0;
+
+    /* The minute-long slope can still be negative when heating restarts. */
+    bool rebound = false;
+    for (int i = n - 2; i >= 0 && p->samples[n - 1].time_s - p->samples[i].time_s <= 12.0; --i) {
+        if (latest - p->samples[i].temp_deci_c >= 2) {
+            rebound = true;
+            break;
+        }
+    }
     if ((double)latest >= upper && slope_deci_per_s >= -0.02 - 1e-12) {
         res.signal = PRED_TIGHTEN_UPPER;
-    } else if (valid && slope_deci_per_s > 0.02 + 1e-12 && pred_deci >= upper - 1e-9) {
+    } else if (valid && slope_deci_per_s > 0.02 + 1e-12 && control >= upper - 1e-9) {
         res.signal = PRED_TIGHTEN_FORECAST;
-    } else if (valid && (double)latest < lower && slope_deci_per_s <= 0.02 + 1e-12) {
+    } else if (valid && !rebound && control < lower - 1e-9 && slope_deci_per_s <= 0.02 + 1e-12) {
         res.signal = PRED_RELAX_CANDIDATE;
     } else {
         res.signal = PRED_HOLD;

@@ -74,6 +74,9 @@ typedef struct {
 void hal_init(cp_hal_t *hal, const char *moddir, const char *sysfs_root_override);
 int hal_probe(cp_hal_t *hal, const cp_config_t *cfg);
 bool hal_has_writable_control(const cp_hal_t *hal);
+/* Source-only samples are never valid telemetry. Complete them before use. */
+int hal_read_source(cp_hal_t *hal, sensor_snapshot_t *out);
+int hal_finish_sample(cp_hal_t *hal, sensor_snapshot_t *out);
 int hal_read_sensors(cp_hal_t *hal, sensor_snapshot_t *out);
 int hal_apply_decision(cp_hal_t *hal, const cp_config_t *cfg, const sensor_snapshot_t *sens,
                        const engine_decision_t *dec, double now_s, bool effective_dry_run);

@@ -160,8 +160,9 @@
         </div>
 
         <div class="field">
-          <div class="range-row"><label for="cfg-horizon">预测时长</label><strong id="lbl-horizon">45 秒</strong></div>
-          <input type="range" id="cfg-horizon" min="15" max="120" step="1" value="45">
+          <div class="range-row"><label for="cfg-horizon">预测时长</label><strong id="lbl-horizon">90 秒</strong></div>
+          <input type="range" id="cfg-horizon" min="15" max="300" step="1" value="90">
+          <p class="q-sub">默认 90 秒，最长 5 分钟。日常温控综合实温和预测温度，超过 90 秒时逐渐降低预测权重。</p>
         </div>
 
         <div class="field">
@@ -296,13 +297,21 @@
         </div>
         <div class="toggle-row">
           <div>
-            <label for="cfg-game-grace" class="q-label">切出游戏后保持旁路 15 秒</label>
+            <label for="cfg-game-grace" class="q-label">切出游戏后保持旁路</label>
             <div class="q-sub">只延续已开启的有线旁路。切回游戏取消计时，切换其他应用不续时。锁屏按原规则处理。</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="cfg-game-grace">
             <span class="slider"></span>
           </label>
+        </div>
+        <div class="field" id="game-grace-duration" hidden>
+          <div class="range-row">
+            <label for="cfg-game-grace-sec">旁路保持时长</label>
+            <label class="exact-value"><input type="number" id="exact-game-grace-sec" aria-label="旁路保持时长（秒）" inputmode="numeric" min="1" max="300" step="1"><span>秒</span></label>
+          </div>
+          <input type="range" id="cfg-game-grace-sec" min="1" max="300" step="1" value="15">
+          <div class="q-sub">1–300 秒，默认 15 秒。从检测到切出时开始计时。只限流时不生效。</div>
         </div>
         <div class="field">
           <div class="range-row"><label for="cfg-game-max-ma">游戏限流上限</label><strong id="lbl-game-max-ma">2000 mA</strong><label class="exact-value"><input type="number" id="exact-game-max-ma" aria-label="游戏限流上限（A）" min="0.5" max="25" step="0.001"><span>A</span></label></div>
@@ -405,7 +414,7 @@
 <details class="fold" id="group-thermal"><summary><span class="tile"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-heat"/></svg></span><span>温控与策略切换</span><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-arrow"/></svg></summary>
 <div class="fold-body">
         <div id="diag-thermal" class="kv-grid"></div>
-        <p class="q-sub">预测信号不一定触发降流。温控步进是本轮温控器的调整量，最终请求还受其他策略约束。</p>
+        <p class="q-sub">判定温度用于日常温控，高温硬保护只看实温。步进是本轮温控器的调整量，最终请求还受其他策略约束。</p>
         <p class="q-sub">近期记录（最新在前，含之前的充电会话）</p>
         <ol id="diag-events" class="diag-events"></ol>
 </div>

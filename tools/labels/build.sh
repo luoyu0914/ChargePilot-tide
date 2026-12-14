@@ -16,4 +16,5 @@ with zipfile.ZipFile(p/'app-labels.jar', 'w') as z:
     # Stored, epoch DOS timestamp: byte-reproducible with the same compiler versions.
     z.writestr(zipfile.ZipInfo('classes.dex'), dex)
 PY
+chmod 444 "$tmp/app-labels.jar"
 mv -f "$tmp/app-labels.jar" "$out"

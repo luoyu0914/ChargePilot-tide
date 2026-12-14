@@ -2,6 +2,6 @@ id=charge_pilot
 name=ChargePilot-tide
 version=v1.1.0
 versionCode=116
-author=玖清雨「软件hachimia+gpt-6.3-astra」
+author=玖清雨「软件cccodroid+gpt-6.3-astra」
 description=Android Root 充电管理模块：分应用温控、SOC 电量保护、有线与无线限流，以及离线 WebUI。
 updateJson=https://raw.githubusercontent.com/luoyu0914/ChargePilot-tide/main/update.json

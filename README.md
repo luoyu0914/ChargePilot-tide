@@ -5,7 +5,7 @@
 >
 > 我的原 GitHub 账号是 [@luoyi0914](https://github.com/luoyi0914)。由于丢失了双重验证（2FA）验证码，我目前无法登录原账号。现在使用的新账号是 [@luoyu0914](https://github.com/luoyu0914)，之前的其他项目也会陆续迁移到这里。
 
-本项目开发使用的软件：[hachimia（GitHub 仓库）](https://github.com/Buddy-Further/hachimia)。
+开发工具：[cccodroid](https://github.com/greyoak111/cccodroid)。
 
 Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过离线 WebUI 查看电池侧功率，按全局、云控分类或单个应用设置充电策略。限流、停充和真旁路是否可用，取决于设备实际暴露的接口。
 
@@ -23,7 +23,7 @@ Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过�
 - **切出游戏回复消息？** 在「策略 → 全局默认 → 游戏策略」开启「切出游戏后保持旁路 15 秒」。只延续已开启的有线游戏旁路，不会把限流变成真旁路。
 - **想知道为什么充得慢？** 在「诊断 → 本次充电诊断」对照请求上限、节点回读和电池实测。
 
-模块作者：**玖清雨「软件hachimia+gpt-6.3-astra」** · 许可证：[GPL-3.0](LICENSE)。此项目基于 [ChargePilot](https://github.com/luoyi0914/ChargePilot)，保留原项目历史和贡献者署名。
+模块作者：**玖清雨「软件cccodroid+gpt-6.3-astra」** · 许可证：[GPL-3.0](LICENSE)。此项目基于 [ChargePilot](https://github.com/luoyi0914/ChargePilot)，保留原项目历史和贡献者署名。
 
 > 从原版迁移：请从本仓库 Releases 手动下载 `ChargePilot-tide_v*.zip` 并覆盖安装一次。为保留原有配置，模块 ID 仍是 `charge_pilot`，两者不能并排安装。安装 tide 版后，更新地址指向本仓库。新机型建议先启用 Dry-Run 观察。
 
@@ -191,9 +191,16 @@ make package CROSS_CC='zig cc -target aarch64-linux-musl -mcpu=baseline' STRIP=l
 
 ## 项目署名与历史贡献者
 
-**ChargePilot-tide：玖清雨「软件hachimia+gpt-6.3-astra」**
+**ChargePilot-tide：玖清雨「软件cccodroid+gpt-6.3-astra」**
 
 - **[luoyi0914](https://github.com/luoyi0914)** — 项目发起、真机测试验证与产品需求定义
 - **[Gemini](https://github.com/gemini-code-assist)** — 架构设计、C 守护进程 / WebUI 联合开发、缺陷审计与测试工程
+- **[ChatGPT（OpenAI）](https://openai.com/chatgpt/)** — 协助重构 WebUI、完善充电诊断与游戏旁路延迟退出，参与回归测试和版本发布。
 
 欢迎通过 Issue 提交诊断快照或通过 PR 贡献新机型 Profile！
+
+## 下载统计
+
+[![模块安装包累计下载量](https://raw.githubusercontent.com/luoyu0914/ChargePilot-tide/download-stats/downloads.svg)](https://github.com/luoyu0914/ChargePilot-tide/releases)
+
+统计本仓库正式版和测试版的安装包下载次数，约每 6 小时更新。仅计入 `ChargePilot-tide_v*.zip`，不含源码、教程、脚本和校验文件。下载次数不等于用户数。

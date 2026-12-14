@@ -1,0 +1,50 @@
+name: 安装包下载量
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */6 * * *'
+
+concurrency: module-download-count
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 统计公开 Release 中的模块安装包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          total=$(gh api --paginate "$repo/releases?per_page=100" |
+            jq -s '[.[][] | select(.draft == false) | .assets[] |
+                    select(.name | test("^ChargePilot-tide_v.+[.]zip$")) |
+                    .download_count] | add // 0')
+          [[ "$total" =~ ^[0-9]+$ ]]
+          width=$((110 + ${#total} * 9))
+          cat > downloads.svg <<SVG
+          <svg xmlns="http://www.w3.org/2000/svg" width="$width" height="24" role="img" aria-label="安装包下载：$total 次">
+            <rect width="100%" height="24" rx="5" fill="#087663"/>
+            <path fill="#19343b" d="M5 0H91V24H5Q0 24 0 19V5Q0 0 5 0Z"/>
+            <path fill="none" stroke="white" stroke-width="1.5" d="M13 5v10m-4-4 4 4 4-4M7 17v2h12v-2"/>
+            <g font-family="sans-serif" font-size="12" fill="white">
+              <text x="25" y="16">安装包下载</text>
+              <text x="100" y="16" font-weight="bold">$total</text>
+            </g>
+          </svg>
+          SVG
+          # Keep generated images off main. Never replace a concurrent update.
+          endpoint="$repo/contents/downloads.svg"
+          old=$(gh api "$endpoint?ref=download-stats" --jq .sha)
+          new=$(git hash-object downloads.svg)
+          if [[ "$old" != "$new" ]]; then
+            gh api --method PUT "$endpoint" -f branch=download-stats -f sha="$old" \
+              -f message="更新模块安装包累计下载量：$total" \
+              -f content="$(base64 -w0 downloads.svg)" --silent
+          fi
+          echo "安装包累计下载：$total 次" >> "$GITHUB_STEP_SUMMARY"

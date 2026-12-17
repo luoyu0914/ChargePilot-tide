@@ -320,7 +320,7 @@
 
   }
 
-  const UI_VERSION = "1.1.1";
+  const UI_VERSION = "1.1.2";
   const signals = {hold: "保持", tighten_upper: "实温触发收紧", tighten_forecast: "预测触发收紧", relax_candidate: "可尝试回升"};
   const outcomes = {enable_ok: "开启命令成功", disable_ok: "关闭命令成功", enable_failed: "开启失败", disable_failed: "关闭失败", none: "尚未调用"};
   const currentResults = {deferred: "等待旁路关闭，保留较低上限", idle: "未下发", observe: "仅观察", unsupported: "无可写节点", failed: "写入失败", ok: "已写入或回读一致"};

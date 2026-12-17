@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="137" height="24" role="img" aria-label="安装包下载：215 次">
+<svg xmlns="http://www.w3.org/2000/svg" width="137" height="24" role="img" aria-label="安装包下载：223 次">
   <rect width="100%" height="24" rx="5" fill="#087663"/>
   <path fill="#19343b" d="M5 0H91V24H5Q0 24 0 19V5Q0 0 5 0Z"/>
   <path fill="none" stroke="white" stroke-width="1.5" d="M13 5v10m-4-4 4 4 4-4M7 17v2h12v-2"/>
   <g font-family="sans-serif" font-size="12" fill="white">
     <text x="25" y="16">安装包下载</text>
-    <text x="100" y="16" font-weight="bold">215</text>
+    <text x="100" y="16" font-weight="bold">223</text>
   </g>
 </svg>

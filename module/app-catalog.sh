@@ -7,6 +7,20 @@ cache="$mod/runtime/app-labels.cache"
 packages() {
   pm list packages "$@" --user current 2>/dev/null || cmd package list packages "$@" --user current
 }
+# Android may reject a module-private file descriptor forwarded to the
+# package service. Give it a pipe instead; only our local cat opens the file.
+# POSIX sh reports the last pipeline command, so require producer success too.
+collect() {
+  pattern=$1; shift
+  rm -f "$tmp/complete" || return 1
+  ("$@" </dev/null 2>/dev/null && : > "$tmp/complete") | cat > "$tmp/input" || return 1
+  [ -f "$tmp/complete" ] && grep -q "$pattern" "$tmp/input"
+}
+collect_packages() {
+  prefix=$1; shift
+  collect "$prefix" pm list packages "$@" --user current ||
+    collect "$prefix" cmd package list packages "$@" --user current
+}
 # Keep WebUI replies short. A content digest binds every page to one complete
 # snapshot, even if another WebUI refreshes the cache between two calls.
 serve() {
@@ -40,10 +54,8 @@ case "$op" in
     mkdir -p "$mod/runtime"
     tmp=$(mktemp -d "$mod/runtime/.labels.XXXXXX") || exit 1
     trap 'rm -rf "$tmp"' EXIT
-    if ! packages -f > "$tmp/input" || ! grep -q '^package:/' "$tmp/input"; then
-      # Some managers expose package names but not APK paths.
-      packages > "$tmp/input" && grep -q '^package:' "$tmp/input" || exit 10
-    fi
+    # Some managers expose package names but not APK paths.
+    collect_packages '^package:/' -f || collect_packages '^package:' || exit 10
     LC_ALL=C sort -u "$tmp/input" > "$tmp/sorted"
     user=$(am get-current-user 2>/dev/null || :)
     case "$user" in ''|*[!0-9]*) user=$(cmd activity get-current-user 2>/dev/null || :);; esac

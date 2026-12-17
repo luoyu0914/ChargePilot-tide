@@ -1,5 +1,6 @@
 #include "scene.h"
 #include "exec_util.h"
+#include "node_io.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -21,14 +22,7 @@ static void trim_ws(char *s) {
 }
 
 static int read_file_line(const char *path, char *buf, size_t sz) {
-    FILE *fp = fopen(path, "r");
-    if (!fp) return -1;
-    if (!fgets(buf, (int)sz, fp)) {
-        fclose(fp);
-        buf[0] = '\0';
-        return -1;
-    }
-    fclose(fp);
+    if (cp_read_node_line(path, buf, sz)) return -1;
     trim_ws(buf);
     return 0;
 }

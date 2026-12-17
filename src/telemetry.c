@@ -1,6 +1,7 @@
 #include "telemetry.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +9,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Count and trim walk the entire CSV; batch those sequential passes. */
+#define HISTORY_BUFFER_SIZE (16 * 1024)
 
 static void json_escape(const char *src, char *dst, size_t dst_sz) {
     if (!dst || dst_sz == 0) return;
@@ -58,6 +62,8 @@ int telemetry_init(cp_telemetry_t *tel, const char *moddir) {
     /* Count existing history rows if file exists */
     FILE *fp = fopen(tel->history_path, "r");
     if (fp) {
+        char io_buf[HISTORY_BUFFER_SIZE];
+        setvbuf(fp, io_buf, _IOFBF, sizeof(io_buf));
         char line[256];
         int count = 0;
         while (fgets(line, sizeof(line), fp)) count++;
@@ -327,6 +333,8 @@ int telemetry_write_status(cp_telemetry_t *tel,
 static void trim_history_file(cp_telemetry_t *tel) {
     FILE *in = fopen(tel->history_path, "r");
     if (!in) return;
+    char io_buf[HISTORY_BUFFER_SIZE];
+    setvbuf(in, io_buf, _IOFBF, sizeof(io_buf));
 
     char **lines = calloc((size_t)(CP_HISTORY_MAX + 64), sizeof(char *));
     if (!lines) {
@@ -355,6 +363,7 @@ static void trim_history_file(cp_telemetry_t *tel) {
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", tel->history_path);
     FILE *out = fopen(tmp_path, "w");
     if (out) {
+        setvbuf(out, io_buf, _IOFBF, sizeof(io_buf));
         fputs(header, out);
         int keep = (total < ring_cap) ? total : ring_cap;
         int start = (total < ring_cap) ? 0 : (total % ring_cap);
@@ -380,19 +389,17 @@ int telemetry_append_history(cp_telemetry_t *tel,
     struct stat st;
     bool need_header = (stat(tel->history_path, &st) != 0 || st.st_size == 0);
 
-    FILE *fp = fopen(tel->history_path, "a");
-    if (!fp) return -1;
-
-    if (need_header) {
-        fprintf(fp, "ts,temp_c,pred_c,wall_c,current_ma,target_ma,soc,state,src,power_mw\n");
-        tel->history_rows = 0;
-    }
+    /* Format the optional header and sample together without opening a stream. */
+    int fd = open(tel->history_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+    if (fd < 0) return -1;
+    const char *header = "ts,temp_c,pred_c,wall_c,current_ma,target_ma,soc,state,src,power_mw\n";
+    if (need_header) tel->history_rows = 0;
 
     char current[16] = "", power[16] = "";
     if (sens->current_valid) snprintf(current, sizeof(current), "%d", sens->charge_ma);
     if (sens->current_valid && sens->voltage_mv > 0) snprintf(power, sizeof(power), "%d", sens->power_mw);
-    fprintf(fp, "%ld,%.1f,%.2f,%.1f,%s,%d,%d,%s,%s,%s\n",
-            (long)time(NULL),
+    dprintf(fd, "%s%ld,%.1f,%.2f,%.1f,%s,%d,%d,%s,%s,%s\n",
+            need_header ? header : "", (long)time(NULL),
             sens->temp_deci_c / 10.0,
             dec->pred.pred_temp_c,
             dec->active_wall_deci_c / 10.0,
@@ -401,7 +408,7 @@ int telemetry_append_history(cp_telemetry_t *tel,
             sens->soc,
             arb_state_name(dec->state),
             charge_src_name(sens->src), power);
-    fclose(fp);
+    close(fd);
     if (need_header) chmod(tel->history_path, 0644);
 
     tel->history_rows++;

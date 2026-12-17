@@ -3,7 +3,7 @@ ZIP_OUT := ChargePilot-tide_v$(VERSION).zip
 
 CORE_SRCS := src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/scene.c src/telemetry.c src/app_policy.c src/app_activity.c
 ALL_SRCS := $(CORE_SRCS) src/main.c
-HEADERS := src/common.h src/exec_util.h src/config.h src/predictor.h src/engine.h src/hal.h src/scene.h src/telemetry.h src/app_policy.h src/app_activity.h
+HEADERS := src/node_io.h src/common.h src/exec_util.h src/config.h src/predictor.h src/engine.h src/hal.h src/scene.h src/telemetry.h src/app_policy.h src/app_activity.h
 
 WARN_FLAGS := -Wall -Wextra -Werror
 FIXTURE_CSV := tests/fixtures/warsaw_oem_replay.csv

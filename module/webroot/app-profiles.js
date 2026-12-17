@@ -102,7 +102,9 @@
     return [...new Set([...doc.order, ...Array.from(names).sort()])].filter(c => c !== globalCategory);
   }
   function candidate(pkg, src, order) {
-    const e = src.get(pkg);
+    return entryCategory(src.get(pkg), order);
+  }
+  function entryCategory(e, order) {
     if (!e) return "";
     return order.find(c => e.cloud.get(c) === "active") || order.find(c => e.cloud.has(c)) || (e.legacy ? "game" : "");
   }
@@ -274,7 +276,12 @@
         error = found.size ? "" : "empty";
       } catch (_) { /* A truncated transfer is never a complete or cacheable list. */ }
       if (generation !== labelsGeneration) return;
-      if (!error) { labels = found; aliases = keys; }
+      if (!error) {
+        // Neither package names nor validated aliases can contain NUL. Join
+        // them with that boundary so one substring search covers every name.
+        for (const [pkg, names] of keys) keys.set(pkg, [pkg.toLowerCase(), ...names].join("\0"));
+        labels = found; aliases = keys; sortedInstalled = null;
+      }
       const why = {reader:"系统和离线读取器未正常完成", packages:"无法读取名称所需的名单",
         bridge:"名称传输失败或不完整", empty:"未获取到有效应用名称"};
       if (error) {
@@ -312,6 +319,7 @@
           const packages = records(pm);
           installed = packages && new Set(packages.filter(s => s.startsWith("package:")).map(s => s.slice(8).trim()).filter(s => packageName.test(s)));
           if (!installed?.size) installed = null;
+          sortedInstalled = null;
           labels = new Map(); aliases = new Map(); nameStatus = installed ? "已读取 " + installed.size + " 个已安装应用，正在读取名称；现在可先按包名搜索。" : "";
           if (!installed) all = true;
           ready = true; page = "menu"; detail = null;
@@ -336,6 +344,32 @@
         return true;
       });
     }
+    // Only the installed set has stable membership across manual rule edits.
+    // Cache its order and search keys until names or packages change.
+    let sortedInstalled;
+    const comparePackages = (a, b) => (labels.get(a) || a).localeCompare(labels.get(b) || b) || a.localeCompare(b);
+    const packageKey = pkg => aliases.get(pkg) || pkg.toLowerCase();
+    // A missing UTF-16 code unit rules out a match. Low-bit collisions only
+    // cause extra includes checks; the mask alone never accepts a result.
+    function characterMask(s) {
+      let mask = 0;
+      for (let i = 0; i < s.length; i++) mask |= 1 << (s.charCodeAt(i) & 31);
+      return mask;
+    }
+    function matchingPackages(q) {
+      if (q.includes("\0")) return [];
+      if (all) return [...knownApps()].filter(pkg => !q || packageKey(pkg).includes(q)).sort(comparePackages);
+      if (!sortedInstalled) sortedInstalled = [...installed].sort(comparePackages).map(pkg => {
+        const key = packageKey(pkg);
+        return {pkg, key, mask: characterMask(key)};
+      });
+      const matches = [], required = characterMask(q);
+      for (const {pkg, key, mask} of sortedInstalled) {
+        if ((mask & required) !== required) continue;
+        if (!q || key.includes(q)) matches.push(pkg);
+      }
+      return matches;
+    }
     function drawList() {
       const q = searchKey(query), searching = q.length > 0;
       if (menu) menu.hidden = searching;
@@ -343,25 +377,24 @@
       filters.hidden = page === "menu" && !searching;
       list.replaceChildren();
       if (filters.hidden) return;
-      const matches = [...knownApps()].filter(pkg => (all || installed?.has(pkg)) &&
-        (pkg.toLowerCase().includes(q) || (aliases.has(pkg) && [...aliases.get(pkg)].some(n => n.includes(q)))));
-      matches.sort((a, b) => (labels.get(a) || a).localeCompare(labels.get(b) || b) || a.localeCompare(b));
+      const matches = matchingPackages(q);
       if (nameStatus) list.append(el("p", nameStatus, "q-sub"));
       if (!matches.length && stats.state !== "labels_error") list.append(el("p", nameStatus.includes("正在读取名称") ? "暂未匹配，名称读完会自动更新结果。" : "没有匹配的应用。可试试包名，或切换名单范围。", "q-sub"));
       for (const pkg of matches.slice(0, limit)) {
         const row = el("div", undefined, "ap-row"), info = el("div");
-        const rule = doc.app.get(pkg) || {}, entry = src.get(pkg), cat = rule.CATEGORY || candidate(pkg, src, cats);
-        info.append(el("strong", labels.get(pkg) || pkg));
-        if (labels.has(pkg)) info.append(el("div", pkg, "q-sub"));
+        const rule = doc.app.get(pkg) || {}, entry = src.get(pkg), cat = rule.CATEGORY || entryCategory(entry, cats);
+        const name = labels.get(pkg);
+        info.append(el("strong", name || pkg));
+        if (name) info.append(el("div", pkg, "q-sub"));
         const source = rule.CATEGORY ? "手动" : entry?.cloud.get(cat) === "active" ? "本机云控" : entry?.cloud.has(cat) ? "历史分类" : "";
         const badges = [cat && cat !== globalCategory ? (source ? source + " · " : "") + catLabel(cat) : "仅跟随全局"];
         if (entry?.legacy) badges.push("来自旧游戏名单");
-        if (installed && !installed.has(pkg)) badges.push("未安装");
+        if (all && installed && !installed.has(pkg)) badges.push("未安装");
         if (rule.DELETED === "1") badges.push("手动已删除");
         for (const [c, flag] of entry?.cloud || []) if (flag === "removed") badges.push("云端已移除 · " + catLabel(c));
         info.append(el("div", badges.join(" · "), "q-sub"));
         const edit = button("编辑", () => open("app", pkg));
-        edit.setAttribute("aria-label", "编辑 " + (labels.get(pkg) || pkg));
+        edit.setAttribute("aria-label", "编辑 " + (name || pkg));
         row.append(info, edit); list.append(row);
       }
       if (matches.length > limit) list.append(button("显示更多（共 " + matches.length + " 项）", () => {limit += 100; drawList();}));
@@ -478,7 +511,7 @@
     }
     function detailPage() {
       const {scope, name} = detail, app = scope === "app", entry = src.get(name);
-      const auto = app ? candidate(name, src, cats) : name;
+      const auto = app ? entryCategory(entry, cats) : name;
       const rows = new Map();
       let category, remove;
       const origin = el("p", undefined, "q-sub", "origin");

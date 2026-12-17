@@ -97,11 +97,27 @@ try {
     input('search',word);
     assert.match(ui('list').text, /高德地图.*com\.autonavi\.minimap/);
   }
+  for (const word of ['minimap高德', '地图amap', '地图\u0000amap']) {
+    input('search', word);
+    assert.doesNotMatch(ui('list').text, /com\.autonavi\.minimap/);
+  }
   input('search', '三角洲');
   assert.match(ui('list').text, /三角洲行动.*com\.tencent\.tmgp\.dfm/);
   input('search', 'com.unknown');
   assert.match(ui('list').text, /com\.unknown/); // installed but absent from all rule files
   assert.equal(text(), original);
+  // A populated search index must not outlive either source of names.
+  apps.splice(apps.indexOf('com.unknown'), 1, 'com.replacement');
+  const firstName = names[0];
+  names[0] = 'com.Game\t改名应用';
+  await click('refresh'); await editor.waitForLabels();
+  assert.doesNotMatch(ui('list').text, /com\.unknown/);
+  input('search', 'replacement'); assert.match(ui('list').text, /com\.replacement/);
+  input('search', '改名'); assert.match(ui('list').text, /改名应用.*com\.Game/);
+  input('search', '示例游戏'); assert.doesNotMatch(ui('list').text, /com\.Game/);
+  apps.splice(apps.indexOf('com.replacement'), 1, 'com.unknown');
+  names[0] = firstName;
+  await click('refresh'); await editor.waitForLabels();
   input('search', '示例游戏');
   assert.match(ui('list').text, /示例游戏.*com.Game.*游戏.*云端已移除/);
   assert.doesNotMatch(ui('list').text, /com.reader|com.wrong/);

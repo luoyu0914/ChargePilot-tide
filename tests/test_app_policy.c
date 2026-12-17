@@ -150,6 +150,48 @@ static void test_cache_and_legacy(void) {
     foreground("com.cache"); assert(!*out.pkg);
 }
 
+static void test_rule_widths(void) {
+    char pkg[CP_MAX_PKG_LEN] = "com.", cat[CP_APP_CATEGORY_LEN];
+    memset(pkg + 4, 'x', sizeof(pkg) - 5);
+    memset(cat, 'z', sizeof(cat) - 1); cat[sizeof(cat)-1] = '\0';
+    FILE *fp = fopen(CLOUD, "w"); assert(fp);
+    fprintf(fp, "b.b read removed\na.a game active\n%s %s active\nb.b image active\n", pkg, cat);
+    assert(!fclose(fp));
+    fp = fopen(RULES, "w"); assert(fp);
+    fprintf(fp, "category %s CC_MA 25000\napp a.a CATEGORY global\napp %s CATEGORY %s\n"
+                "app b.b CC_MA 1800\napp b.b CC_MA 65537\n", cat, pkg, cat);
+    assert(!fclose(fp) && app_policy_reload(p) == 1);
+    foreground(pkg); assert(!strcmp(out.category, cat) && out.cfg.cc_ma == 25000);
+    foreground("a.a"); assert(!*out.category);
+    foreground("b.b"); assert(!strcmp(out.category, "image") && out.cfg.cc_ma == 1800);
+    write_text(RULES, "app b.b CATEGORY game\n");
+    assert(app_policy_reload(p) == 1);
+    foreground(pkg); assert(!strcmp(out.category, cat) && out.cfg.cc_ma == base.cc_ma);
+    foreground("b.b"); assert(out.game_trigger);
+    assert(!unlink(CLOUD) && !unlink(RULES));
+}
+
+static void test_many_cloud_categories(void) {
+    FILE *fp = fopen(CLOUD, "w"); assert(fp);
+    for (int i = 0; i < CP_APP_MAX_ORDER + 8; i++)
+        fprintf(fp, "com.item%02d group%02d active\n", i, i);
+    fputs("com.mix group00 active\ncom.mix group39 active\n", fp);
+    assert(!fclose(fp));
+    write_text(RULES, "order group39 game\n");
+    assert(app_policy_reload(p) == 1);
+    for (int i = 0; i < CP_APP_MAX_ORDER + 8; i++) {
+        char pkg[32], cat[32];
+        snprintf(pkg, sizeof(pkg), "com.item%02d", i);
+        snprintf(cat, sizeof(cat), "group%02d", i);
+        foreground(pkg); assert(!strcmp(out.category, cat));
+    }
+    foreground("com.mix"); assert(!strcmp(out.category, "group39"));
+    write_text(RULES, "order game\n");
+    assert(app_policy_reload(p) == 1);
+    foreground("com.mix"); assert(!strcmp(out.category, "group00"));
+    assert(!unlink(CLOUD) && !unlink(RULES));
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR");
     int n = snprintf(root, sizeof(root), "%s/cp-policy-XXXXXX", tmp && *tmp ? tmp : "/tmp");
@@ -162,7 +204,8 @@ int main(void) {
     base.cc_bypass_thermal_wall = 1;
     base.bypass_manual = base.soc_limit_enable = 1;
     p = app_policy_create("."); assert(p && app_policy_reload(p) == 1);
-    test_precedence(); test_retention(); test_cache_and_legacy();
+    test_precedence(); test_retention(); test_cache_and_legacy(); test_rule_widths();
+    test_many_cloud_categories();
     app_policy_destroy(p);
     assert(!rmdir("runtime") && !chdir(saved) && !rmdir(root));
     puts("PASS: app policy precedence, validation, retention, cache, legacy");

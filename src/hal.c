@@ -1,5 +1,6 @@
 #include "hal.h"
 #include "exec_util.h"
+#include "node_io.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -42,15 +43,7 @@ static void join_sysfs_path(const cp_hal_t *hal, const char *abs_sysfs, char *ds
 }
 
 static int read_text_file(const char *path, char *buf, size_t buf_sz) {
-    if (!path || !*path || !buf || buf_sz == 0) return -1;
-    FILE *fp = fopen(path, "r");
-    if (!fp) return -1;
-    if (!fgets(buf, (int)buf_sz, fp)) {
-        fclose(fp);
-        buf[0] = '\0';
-        return -1;
-    }
-    fclose(fp);
+    if (cp_read_node_line(path, buf, buf_sz)) return -1;
     trim_str(buf);
     return 0;
 }
@@ -674,8 +667,11 @@ int hal_read_source(cp_hal_t *hal, sensor_snapshot_t *out) {
     join_sysfs_path(hal, "/sys/class/power_supply/usb/online", p, sizeof(p));
     read_long_file(p, &usb_online);
 
-    join_sysfs_path(hal, "/sys/class/power_supply/wireless/online", p, sizeof(p));
-    read_long_file(p, &wls_online);
+    /* USB wins even if both inputs report online. */
+    if (usb_online != 1) {
+        join_sysfs_path(hal, "/sys/class/power_supply/wireless/online", p, sizeof(p));
+        read_long_file(p, &wls_online);
+    }
 
     join_sysfs_path(hal, "/sys/class/power_supply/battery/status", p, sizeof(p));
     read_text_file(p, out->status, sizeof(out->status));

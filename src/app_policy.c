@@ -18,7 +18,7 @@ typedef enum {
     KEEP, MINUTES, NIGHT, DELETED, FIELD_COUNT
 } field_t;
 
-typedef struct { const char *key; int min, max; } field_spec_t;
+typedef struct { const char *key; uint16_t min, max; } field_spec_t;
 static const field_spec_t fields[FIELD_COUNT] = {
     [WALL] = {"WALL", 300, 520}, [WIRED] = {"MAX_MA_WIRED", 500, 25000},
     [SCREEN_ON] = {"MAX_MA_SCREEN_ON", 500, 25000}, [WIRELESS] = {"MAX_MA_WIRELESS", 500, 15000},
@@ -29,17 +29,30 @@ static const field_spec_t fields[FIELD_COUNT] = {
     [DELETED] = {"DELETED", 0, 1}
 };
 
+_Static_assert(FIELD_COUNT <= 16, "rule presence must fit in uint16_t");
 typedef struct {
-    char name[CP_MAX_PKG_LEN], category[CP_APP_CATEGORY_LEN];
-    unsigned present;
-    int val[FIELD_COUNT];
+    uint16_t present, nvalues;
+    uint16_t val[]; /* values in field order, then name\0category\0 */
 } rule_t;
+
+static char *rule_name(rule_t *r) {
+    return (char *)(r->val + r->nvalues);
+}
+
+/* In compacted rules, the slot of a present field is the number of earlier
+ * fields set, including any explicit zero values. */
+static uint16_t rule_value(const rule_t *r, field_t f) {
+    return r->val[__builtin_popcount(r->present & ((1u << f) - 1))];
+}
+
+typedef struct { void *data; size_t count, stride; } rules_t;
 
 typedef struct { char pkg[CP_MAX_PKG_LEN], category[CP_APP_CATEGORY_LEN]; bool active; } row_t;
 typedef struct {
-    row_t *rows;
-    rule_t *apps, *cats;
-    size_t nrows, napps, ncats, norder;
+    void *rows; /* row_t while loading, packed string pairs after indexing */
+    size_t row_stride;
+    rules_t apps, cats;
+    size_t nrows, norder;
     char order[CP_APP_MAX_ORDER][CP_APP_CATEGORY_LEN];
 } snapshot_t;
 
@@ -78,8 +91,8 @@ static bool pkg_ok(const char *s) {
 
 static void clear_db(snapshot_t *db) {
     free(db->rows);
-    free(db->apps);
-    free(db->cats);
+    free(db->apps.data);
+    free(db->cats.data);
     memset(db, 0, sizeof(*db));
 }
 
@@ -98,10 +111,51 @@ static void *slot(void **data, size_t n, size_t limit, size_t size) {
     return entry;
 }
 
-static rule_t *find_rule(rule_t *rules, size_t count, const char *name) {
-    for (size_t i = 0; i < count; i++)
-        if (strcmp(rules[i].name, name) == 0) return rules + i;
+static rule_t *rule_at(const rules_t *rules, size_t i) {
+    return (rule_t *)((char *)rules->data + i * rules->stride);
+}
+
+static rule_t *find_rule(const rules_t *rules, const char *name) {
+    for (size_t i = 0; i < rules->count; i++) {
+        rule_t *r = rule_at(rules, i);
+        if (!strcmp(rule_name(r), name)) return r;
+    }
     return NULL;
+}
+
+static size_t rule_stride(size_t values, size_t strings) {
+    size_t align = _Alignof(rule_t);
+    size_t size = sizeof(rule_t) + values * sizeof(uint16_t) + strings;
+    return (size + align - 1) / align * align;
+}
+
+/* CATEGORY can be replaced until parsing finishes. Only then do we know
+ * the final width, and can safely drop both unused slots and string space. */
+static void compact_rules(rules_t *rules) {
+    if (!rules->count) return;
+    size_t stride = 0;
+    for (size_t i = 0; i < rules->count; i++) {
+        rule_t *r = rule_at(rules, i);
+        const char *name = rule_name(r);
+        size_t len = strlen(name) + 1;
+        size_t strings = len + strlen(name + len) + 1;
+        /* Parse into a dense field array so duplicate keys overwrite cheaply.
+         * Once immutable, keep only present values, in field order. */
+        r->nvalues = 0;
+        for (unsigned f = 0; f < FIELD_COUNT; f++) {
+            if (r->present & (1u << f)) r->val[r->nvalues++] = r->val[f];
+        }
+        memmove(rule_name(r), name, strings);
+        size_t width = rule_stride(r->nvalues, strings);
+        if (width > stride) stride = width;
+    }
+    if (stride < rules->stride) {
+        for (size_t i = 1; i < rules->count; i++)
+            memmove((char *)rules->data + i * stride, rule_at(rules, i), stride);
+        rules->stride = stride;
+    }
+    void *compact = realloc(rules->data, rules->count * stride);
+    if (compact) rules->data = compact;
 }
 
 static bool value_ok(field_t f, const char *s, int *out) {
@@ -135,10 +189,8 @@ static int parse_line(snapshot_t *db, char *line, bool cloud) {
     if (cloud) {
         if (n != 3 || !pkg_ok(v[0]) || !category_ok(v[1]) ||
             (strcmp(v[2], "active") && strcmp(v[2], "removed"))) return 0;
-        void *rows = db->rows;
-        row_t *r = slot(&rows, db->nrows, CP_APP_MAX_CLOUD_ROWS, sizeof(*r));
+        row_t *r = slot(&db->rows, db->nrows, CP_APP_MAX_CLOUD_ROWS, sizeof(*r));
         if (!r) return -1;
-        db->rows = rows;
         strcpy(r->pkg, v[0]);
         strcpy(r->category, v[1]);
         r->active = !strcmp(v[2], "active");
@@ -165,18 +217,17 @@ static int parse_line(snapshot_t *db, char *line, bool cloud) {
         if (!app || strcmp(v[2], "CATEGORY") || !category_ok(v[3])) return 0;
     } else if ((!app && (f == NIGHT || f == DELETED)) || !value_ok(f, v[3], &value)) return 0;
 
-    size_t *count = app ? &db->napps : &db->ncats;
-    rule_t **rules = app ? &db->apps : &db->cats;
-    rule_t *r = find_rule(*rules, *count, v[1]);
+    rules_t *rules = app ? &db->apps : &db->cats;
+    rule_t *r = find_rule(rules, v[1]);
     if (!r) {
-        void *rows = *rules;
-        r = slot(&rows, *count, app ? CP_APP_MAX_APPS : CP_APP_MAX_CATEGORIES, sizeof(*r));
+        rules->stride = rule_stride(FIELD_COUNT, CP_MAX_PKG_LEN + CP_APP_CATEGORY_LEN);
+        r = slot(&rules->data, rules->count, app ? CP_APP_MAX_APPS : CP_APP_MAX_CATEGORIES, rules->stride);
         if (!r) return -1;
-        *rules = rows;
-        strcpy(r->name, v[1]);
-        (*count)++;
+        r->nvalues = FIELD_COUNT;
+        strcpy(rule_name(r), v[1]);
+        rules->count++;
     }
-    if (f == FIELD_COUNT) strcpy(r->category, v[3]);
+    if (f == FIELD_COUNT) strcpy(rule_name(r) + strlen(v[1]) + 1, v[3]);
     else { r->val[f] = value; r->present |= 1u << f; }
     return 0;
 }
@@ -201,6 +252,9 @@ static int load_file(snapshot_t *db, const char *path, bool cloud, const stamp_t
     if (fd < 0) return -1;
     FILE *fp = fdopen(fd, "r");
     if (!fp) { close(fd); return -1; }
+    /* Batch sequential reads of large catalogs. The stream closes before return. */
+    char io_buf[16 * 1024];
+    setvbuf(fp, io_buf, _IOFBF, sizeof(io_buf));
     int rc = -1, c;
     size_t pos = 0, total = 0;
     char line[LINE_LIMIT];
@@ -229,22 +283,51 @@ static int compare_rows(const void *a, const void *b) {
     return strcmp(((const row_t *)a)->pkg, ((const row_t *)b)->pkg);
 }
 
+static size_t rank(const snapshot_t *db, const char *cat);
 static bool beats(const snapshot_t *db, const char *cat, const char *best);
+
+/* After resolving priorities, reuse the order table as a small dictionary.
+ * A category starts with a lowercase letter, so a one-byte index cannot
+ * collide with a literal name. Excess categories stay inline. */
+_Static_assert(CP_APP_MAX_ORDER <= 'a', "category indices must not overlap names");
+static size_t encode_category(snapshot_t *db, char *cat) {
+    size_t index = rank(db, cat);
+    if (index == CP_APP_MAX_ORDER) return strlen(cat) + 1;
+    if (index == db->norder) strcpy(db->order[db->norder++], cat);
+    cat[0] = (char)index;
+    return 1;
+}
 
 /* Collapse multiple memberships only after reading order. This keeps the hot
  * path one binary lookup, even if a package appears in many cloud records. */
 static void index_rows(snapshot_t *db) {
     if (!db->nrows) return;
-    qsort(db->rows, db->nrows, sizeof(*db->rows), compare_rows);
+    row_t *rows = db->rows;
+    qsort(rows, db->nrows, sizeof(*rows), compare_rows);
     size_t n = 0;
     for (size_t i = 0; i < db->nrows; i++) {
-        row_t *r = &db->rows[i];
-        if (n && !strcmp(db->rows[n-1].pkg, r->pkg)) {
-            row_t *best = &db->rows[n-1];
+        row_t *r = &rows[i];
+        if (n && !strcmp(rows[n-1].pkg, r->pkg)) {
+            row_t *best = &rows[n-1];
             if ((r->active && !best->active) ||
                 (r->active == best->active && beats(db, r->category, best->category))) *best = *r;
-        } else db->rows[n++] = *r;
+        } else rows[n++] = *r;
     }
+    /* Size slots for the longest package and encoded category. Both fields
+     * only move left, so overlapping copies cannot clobber unread data. */
+    for (size_t i = 0; i < n; i++) {
+        size_t len = strlen(rows[i].pkg) + 1 + encode_category(db, rows[i].category);
+        if (len > db->row_stride) db->row_stride = len;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char *dst = (char *)db->rows + i * db->row_stride;
+        size_t len = strlen(rows[i].pkg) + 1;
+        const char *cat = rows[i].category;
+        memmove(dst, rows[i].pkg, len);
+        memmove(dst + len, cat, cat[0] < CP_APP_MAX_ORDER ? 1 : strlen(cat) + 1);
+    }
+    void *compact = realloc(db->rows, n * db->row_stride);
+    if (compact) db->rows = compact;
     db->nrows = n;
 }
 
@@ -283,6 +366,8 @@ int app_policy_reload(cp_app_policy_t *p) {
         if (get_stamp(p->paths[i], &end) || !same_stamp(&s[i], &end)) { clear_db(&next); return -1; }
     }
     index_rows(&next);
+    compact_rules(&next.apps);
+    compact_rules(&next.cats);
     clear_db(&p->db);
     p->db = next;
     memcpy(p->stamps, s, sizeof(s));
@@ -291,7 +376,7 @@ int app_policy_reload(cp_app_policy_t *p) {
 }
 
 bool app_policy_has_entries(const cp_app_policy_t *p) {
-    return p && (p->db.napps || p->db.nrows);
+    return p && (p->db.apps.count || p->db.nrows);
 }
 
 static size_t rank(const snapshot_t *db, const char *cat) {
@@ -309,9 +394,16 @@ static const char *cloud_category(const snapshot_t *db, const char *pkg) {
     size_t lo = 0, hi = db->nrows;
     while (lo < hi) {
         size_t mid = lo + (hi - lo)/2;
-        if (strcmp(db->rows[mid].pkg, pkg) < 0) lo = mid+1; else hi = mid;
+        const char *key = (const char *)db->rows + mid * db->row_stride;
+        int cmp = strcmp(key, pkg);
+        if (!cmp) {
+            const char *cat = key + strlen(key) + 1;
+            unsigned index = (unsigned char)cat[0];
+            return index < db->norder ? db->order[index] : cat;
+        }
+        if (cmp < 0) lo = mid+1; else hi = mid;
     }
-    return lo < db->nrows && !strcmp(db->rows[lo].pkg, pkg) ? db->rows[lo].category : NULL;
+    return NULL;
 }
 
 static bool has(const rule_t *r, field_t f) { return r && (r->present & (1u << f)); }
@@ -321,7 +413,7 @@ static void overlay(cp_app_result_t *out, options_t *opts, const rule_t *r) {
     if (!r) return;
     cp_config_t *c = &out->cfg;
     if (has(r, WALL)) {
-        int wall = r->val[WALL];
+        int wall = rule_value(r, WALL);
         if (wall >= c->hard_cutoff_deci) wall = c->hard_cutoff_deci - 1;
         c->wall_idle_deci = c->wall_screen_on_deci = c->wall_wireless_deci = wall;
     }
@@ -329,18 +421,20 @@ static void overlay(cp_app_result_t *out, options_t *opts, const rule_t *r) {
     const field_t keys[] = {WIRED, SCREEN_ON, WIRELESS, CC};
     for (size_t i = 0; i < sizeof(keys)/sizeof(*keys); i++) {
         field_t f = keys[i];
-        if (has(r, f) && r->val[f] >= c->min_safe_ma) *currents[i] = r->val[f];
+        if (!has(r, f)) continue;
+        int value = rule_value(r, f);
+        if (value >= c->min_safe_ma) *currents[i] = value;
     }
-    if (has(r, MODE)) c->charge_mode = (charge_mode_t)r->val[MODE];
+    if (has(r, MODE)) c->charge_mode = (charge_mode_t)rule_value(r, MODE);
     if (has(r, SKIP_WALL)) {
-        c->cc_bypass_thermal_wall = r->val[SKIP_WALL];
-        out->explicit_cc_skip = r->val[SKIP_WALL] != 0;
+        c->cc_bypass_thermal_wall = rule_value(r, SKIP_WALL);
+        out->explicit_cc_skip = c->cc_bypass_thermal_wall != 0;
     }
-    if (has(r, BYPASS)) opts->bypass = r->val[BYPASS];
-    if (has(r, PSEUDO)) opts->pseudo = r->val[PSEUDO];
-    if (has(r, KEEP)) opts->keep = r->val[KEEP];
-    if (has(r, MINUTES)) opts->minutes = r->val[MINUTES];
-    if (has(r, NIGHT) && r->val[NIGHT]) { c->night_enable = 0; out->night_exception = true; }
+    if (has(r, BYPASS)) opts->bypass = rule_value(r, BYPASS);
+    if (has(r, PSEUDO)) opts->pseudo = rule_value(r, PSEUDO);
+    if (has(r, KEEP)) opts->keep = rule_value(r, KEEP);
+    if (has(r, MINUTES)) opts->minutes = rule_value(r, MINUTES);
+    if (has(r, NIGHT) && rule_value(r, NIGHT)) { c->night_enable = 0; out->night_exception = true; }
 }
 
 const char *app_policy_retained_candidate(const cp_app_policy_t *p) { return p ? p->candidate : ""; }
@@ -371,14 +465,17 @@ void app_policy_resolve(cp_app_policy_t *p, const cp_config_t *base, charge_src_
     else app_policy_note_ended(p);
     if (!fg || !*fg || strlen(fg) >= CP_MAX_PKG_LEN) return;
     const bool legacy = config_is_game_pkg(base, fg);
-    const rule_t *app = p ? find_rule(p->db.apps, p->db.napps, fg) : NULL;
-    if (has(app, DELETED) && app->val[DELETED]) { app_policy_note_ended(p); return; }
+    rule_t *app = p ? find_rule(&p->db.apps, fg) : NULL;
+    if (has(app, DELETED) && rule_value(app, DELETED)) { app_policy_note_ended(p); return; }
     const char *cloud = p ? cloud_category(&p->db, fg) : NULL;
     const char *cat = cloud ? cloud : "";
     if (!cloud && legacy) cat = "game";
-    if (app && app->category[0]) cat = strcmp(app->category, "global") == 0 ? "" : app->category;
+    if (app) {
+        const char *override = rule_name(app) + strlen(fg) + 1;
+        if (*override) cat = !strcmp(override, "global") ? "" : override;
+    }
     if (!*cat && !app) { app_policy_note_ended(p); return; }
-    const rule_t *group = p && *cat ? find_rule(p->db.cats, p->db.ncats, cat) : NULL;
+    const rule_t *group = p && *cat ? find_rule(&p->db.cats, cat) : NULL;
     out->managed = app || cloud || group;
     strcpy(out->pkg, fg);
     strcpy(out->category, cat);

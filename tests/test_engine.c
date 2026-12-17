@@ -707,6 +707,22 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     assert(hal_finish_sample(&hal, &source) == 0 && source.valid);
     assert(source.wired_readback == 9000000 && source.wireless_readback == -1);
 
+    /* USB takes priority, but each poll must notice unplug and reconnect. */
+    char usb[512], wireless[512];
+    snprintf(usb, sizeof(usb), "%s/sys/class/power_supply/usb/online", sys_p);
+    snprintf(wireless, sizeof(wireless), "%s/sys/class/power_supply/wireless/online", sys_p);
+    write_str(wireless, "1\n");
+    assert(!hal_read_source(&hal, &source) && source.src == CHG_SRC_WIRED);
+    assert(!strcmp(source.status, "Charging"));
+    write_str(usb, "0\n");
+    assert(!hal_read_sensors(&hal, &source) && source.src == CHG_SRC_WIRELESS);
+    assert(source.wireless_readback == 3000000 && source.wired_readback == -1);
+    assert(unlink(usb) == 0);
+    assert(!hal_read_source(&hal, &source) && source.src == CHG_SRC_WIRELESS);
+    write_str(usb, "1\n");
+    assert(!hal_read_source(&hal, &source) && source.src == CHG_SRC_WIRED);
+    write_str(wireless, "0\n");
+
     /* A failed release must not lift the current ceiling or forget the bypass. */
     snprintf(hal.bypass_node, sizeof(hal.bypass_node), "%s", sys_p); /* directory: write fails */
     snprintf(hal.bypass_off_val, sizeof(hal.bypass_off_val), "0");
@@ -740,8 +756,12 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     assert(scene_get_screen(&sc, 121, false) == SCREEN_IDLE);
     write_str(p, "100");
     assert(scene_get_screen(&sc, 122, false) == SCREEN_INTERACTIVE);
+    write_str(p, "0\r\n100\n");
+    assert(scene_get_screen(&sc, 123, true) == SCREEN_IDLE);
+    write_str(p, "");
+    assert(scene_get_screen(&sc, 124, true) == SCREEN_UNKNOWN);
     assert(unlink(p) == 0);
-    assert(scene_get_screen(&sc, 123, true) == SCREEN_UNKNOWN);
+    assert(scene_get_screen(&sc, 125, true) == SCREEN_UNKNOWN);
 
     /* Cleanup temp dir */
     char rm_cmd[600];

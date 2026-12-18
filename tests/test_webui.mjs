@@ -12,10 +12,13 @@ const html = fs.readFileSync(path.join(webroot, "index.html"), "utf8");
 const css = fs.readFileSync(path.join(webroot, "style.css"), "utf8");
 const js = fs.readFileSync(path.join(webroot, "app.js"), "utf8");
 
+const compat = fs.readFileSync(path.join(webroot, 'compat.js'), 'utf8');
+assert.match(html, /<script src="compat.js"><\/script>\s*<script src="app-profiles.js">/);
 // 1. Zero external CDN check
 const externalUrlRe = /https?:\/\//i;
 assert.equal(externalUrlRe.test(html), false, "index.html must not contain external URLs");
 assert.equal(externalUrlRe.test(css), false, "style.css must not contain external URLs");
+assert.equal(externalUrlRe.test(compat), false, 'no external WebView navigations or assets');
 assert.equal(externalUrlRe.test(js), false, "app.js must not contain external URLs");
 
 // The policy subpage is internal. Every static id, setting group and accessible control is unique.
@@ -161,8 +164,13 @@ const mockFs = {
 
 const executedCmds = [];
 let configReadFailure = false;
+let sample = () => ({errno:1,stdout:""});
+let lookup = () => ({errno:1,stdout:''});
 const mockExec = (cmd) => {
   executedCmds.push(cmd);
+  if (cmd.endsWith("/device-catalog.sh' sample")) return sample();
+  if (cmd.endsWith("/device-catalog.sh' info")) return {errno:0,stdout:'Redmi\nsun\n17\n6.6.118\n.\n'};
+  if (cmd.includes("/device-catalog.sh' lookup ")) return lookup(cmd);
   const catM = cmd.match(/^cat '([^']+)'/);
   if (catM && configReadFailure && catM[1].endsWith("/config.conf")) return {errno: 1, stdout: "DRY_RUN=0\n", stderr: "read failed"};
   if (catM) return { errno: 0, stdout: mockFs[catM[1]] || "", stderr: "" };
@@ -224,6 +232,7 @@ sandbox.window = sandbox;
 sandbox.__CP_MOCK_EXEC__ = mockExec;
 sandbox.__CP_NO_AUTOPOLL__ = true;
 
+vm.runInNewContext(compat, sandbox, {filename:'compat.js'});
 vm.runInNewContext(js, sandbox, { filename: "app.js" });
 
 // Allow microtasks to settle
@@ -588,5 +597,81 @@ mockFs["/data/adb/modules/charge_pilot/runtime/history.csv"] = "";
 tabBtns[0].dispatch("click");
 await sandbox.__CP_UI__.pollTelemetry();
 assert.ok(byId.get("trend-svg").innerHTML.includes("采样 2 点以上"), "empty history should render placeholder text");
+
+// Local display, explicit opt-in, read-only catalog and minimal report.
+assert.ok(!executedCmds.some(c => c.includes('device-catalog.sh')));
+const center = byId.get('group-compat');
+const key = k => byId.get('compat-'+k);
+const tick = () => new Promise(setImmediate);
+const fresh = {...fixture, ts:Math.floor(Date.now()/1000), effective_dry_run:true,
+  auto_dry_run:true, unverified_device:true, hal:{...fixture.hal,backend:'auto:generic_psy',profile:''}};
+async function statusForCompat(s) {
+  mockFs[runtime+'status.json']=JSON.stringify(s);
+  await sandbox.__CP_UI__.pollTelemetry();
+}
+await statusForCompat(fresh);
+assert.match(byId.get('dry-run-banner-text').textContent,/强制仅观察/);
+assert.equal(byId.get('btn-manual-charge').disabled,true);
+assert.equal(byId.get('session-open').disabled,true);
+center.open=true;center.dispatch('toggle');await tick();
+assert.equal(executedCmds.filter(c=>c.includes('device-catalog.sh')).length,1);
+assert.ok(executedCmds.at(-1).endsWith("/device-catalog.sh' info"));
+const query = async () => {key('query').dispatch('click');await tick()};
+const answer = items => ({errno:0,stdout:JSON.stringify({total:items.length,items,offset:0})});
+const row = {device:'warsaw',brand:'Redmi',model:'M332BF',system:'HyperOS',kernel:'6.6.118',
+  level:2,wired:'verified',wireless:'unknown',bypass:'configured',stop:'unsupported'};
+const unchanged=mockFs[confPath];
+lookup=cmd => {
+  assert.equal(cmd,"sh '/data/adb/modules/charge_pilot/device-catalog.sh' lookup warsaw");
+  return answer([row]);
+};
+await query();
+assert.match(key('records').children[0].textContent,/L2 部分验证/);
+assert.match(key('records').children[0].textContent,/真旁路：有配置，待验证/);
+assert.match(key('policy').textContent,/强制仅观察/);
+assert.equal(mockFs[confPath],unchanged);
+lookup=()=>answer([]);await query();assert.match(key('result').textContent,/未收录/);
+for (const bad of [answer([{...row,device:'foreign'}]),answer([{...row,level:3}]),
+    answer([{...row,wired:'__proto__'}]),{errno:0,stdout:'{'},{errno:28,stdout:''}]) {
+  lookup=()=>bad;await query();assert.match(key('result').textContent,/查询失败/);
+}
+let finish;
+lookup=()=>new Promise(resolve=>{finish=resolve});
+await query();assert.equal(key('query').disabled,true);
+await statusForCompat({...fresh,device:'invalid;echo x'});
+finish(answer([row]));await tick();assert.equal(key('result').textContent,'');
+assert.equal(key('query').disabled,true);
+const beforeInvalid=executedCmds.length;await query();assert.equal(executedCmds.length,beforeInvalid);
+await statusForCompat({...fresh,ts:1});
+assert.equal(key('query').disabled,true);assert.equal(key('export').disabled,true);
+await statusForCompat({...fresh,hal:{...fresh.hal,backend:'override',wired_node:'/sys/private/manual'}});
+key('export').dispatch('click');await tick();
+const file=Object.keys(mockFs).find(p=>p.startsWith('/sdcard/Download/charge_pilot_compat_'));
+assert.ok(file);const report=JSON.parse(mockFs[file]);
+assert.equal(report.schema,'tide.compat/3');assert.equal(report.brand,'Redmi');
+assert.equal(report.kernel,'6.6.118');assert.deepEqual(report.nodes,{});
+assert.doesNotMatch(mockFs[file],/private|fg_pkg|profile_pkg|history|serial|\bpid\b|timestamp|android_id|config|log_tail/);
+assert.match(key('saved').textContent,/未上传/);
+assert.deepEqual(report.samples,{});
+const beforeSampling = executedCmds.filter(c=>c.includes('lookup ')).length;
+for (const scene of ['none','wired','wireless']) {
+  key('scene').value=scene;
+  sample=()=>({errno:0,stdout:`mca/wired_chg_curr\twbit\t5000000\nbattery/current_now\tro\t-55000\nusb/online\tro\t${scene==='wired'?1:0}\n.\n`});
+  key('sample').dispatch('click');await tick();
+}
+key('preview').dispatch('click');await tick();
+const preview=JSON.parse(key('json').textContent);
+assert.deepEqual(Object.keys(preview.samples),['none','wired','wireless']);
+assert.deepEqual(preview.samples.wired['usb/online'],['ro','1']);
+assert.equal(preview.samples.none['battery/current_now'][1],'-55000');
+assert.equal(preview.samples.wired['mca/wired_chg_curr'][1],'5000000');
+sample=()=>({errno:0,stdout:'usb/online\tro\t0\n'});
+key('sample').dispatch('click');await tick();assert.match(key('progress').textContent,/失败/);
+key('preview').dispatch('click');await tick();assert.deepEqual(JSON.parse(key('json').textContent),preview);
+key('clear').dispatch('click');assert.equal(key('json').textContent,'');
+key('preview').dispatch('click');await tick();assert.deepEqual(JSON.parse(key('json').textContent).samples,{});
+await statusForCompat({...fresh,effective_dry_run:false});assert.equal(key('sample').disabled,true);
+assert.equal(executedCmds.filter(c=>c.includes('lookup ')).length,beforeSampling);
+console.log('PASS: offline compatibility center, catalog validation, stale requests and redacted export');
 
 console.log("PASS: WebUI static checks, zero-CDN audit, stale heartbeat & three-page mock ksu.exec verification!");

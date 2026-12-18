@@ -63,6 +63,10 @@ flowchart LR
 
 ## 4. HAL 能力掩码与写安全
 
+`caps` 表示已发现接口，不是写许可。`control_configured` 只由本地匹配到可用接口的 Profile 或显式覆写设定。未匹配的 MCA 和通用探测只有诊断用途；主循环据此强制仅观察，HAL 写入与恢复入口也独立检查。部分 Profile 不会借用其他探测接口。Profile 可声明 `MATCH_MODEL` 精确匹配 `ro.product.model`，旧配置没有该字段时仍按代号匹配。此版本不自动验证系统或内核版本。
+
+WebUI 的 `compat.js` 在展开适配中心时调用 `device-catalog.sh info` 读取选定公开属性。只有主动查询才调用 `lookup`，通过固定域名、校验证书的系统 curl 获取 JSON，限制代号字符、响应大小及超时；响应仅作为文本展示，不由守护进程读取。导出按允许列表另建 JSON，不复用完整诊断快照。
+
 ```c
 HAL_CAP_WIRED_CURR     = (1u << 0)  // 有线连续限流
 HAL_CAP_WIRELESS_CURR  = (1u << 1)  // 无线连续限流

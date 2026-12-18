@@ -128,23 +128,6 @@ static int invoke_micharge(const cp_hal_t *hal, int tx_code, int arg_val) {
     return (cp_exec_status(argv) == 0) ? 0 : -1;
 }
 
-static bool is_mca_business_battery(const cp_hal_t *hal) {
-    char link_path[CP_MAX_PATH];
-    char target[CP_MAX_PATH];
-    join_sysfs_path(hal, "/sys/class/power_supply/battery/device/driver", link_path, sizeof(link_path));
-    ssize_t n = readlink(link_path, target, sizeof(target) - 1);
-    if (n > 0) {
-        target[n] = '\0';
-        if (strstr(target, "business_battery") != NULL) return true;
-    }
-    /* Also check presence of mca_charger_thermal directory */
-    char mca_dir[CP_MAX_PATH];
-    join_sysfs_path(hal, "/sys/devices/platform/soc/soc:mca_charger_thermal", mca_dir, sizeof(mca_dir));
-    struct stat st;
-    if (stat(mca_dir, &st) == 0) return true;
-    return false;
-}
-
 void hal_init(cp_hal_t *hal, const char *moddir, const char *sysfs_root_override) {
     if (!hal) return;
     memset(hal, 0, sizeof(*hal));
@@ -222,7 +205,8 @@ static void record_orig_baselines(cp_hal_t *hal) {
 }
 
 static bool try_load_profile(cp_hal_t *hal) {
-    if (!hal->moddir[0] || !hal->device[0]) return false;
+    if (!hal->moddir[0] || !hal->device[0] || !strcmp(hal->device, "unknown") ||
+        !strcmp(hal->device, "example") || strchr(hal->device, '/') || strstr(hal->device, "..")) return false;
 
     char prof_path[CP_MAX_PATH];
     snprintf(prof_path, sizeof(prof_path), "%s/profiles/%s.conf", hal->moddir, hal->device);
@@ -255,7 +239,12 @@ static bool try_load_profile(cp_hal_t *hal) {
         trim_str(k);
         trim_str(v);
 
-        if (strcmp(k, "WIRED_NODE") == 0) snprintf(wired_rel, sizeof(wired_rel), "%s", v);
+        if (strcmp(k, "MATCH_MODEL") == 0) {
+            if (!*v || !strcmp(hal->model, "unknown") || strcmp(hal->model, v)) {
+                fclose(fp);
+                return false;
+            }
+        } else if (strcmp(k, "WIRED_NODE") == 0) snprintf(wired_rel, sizeof(wired_rel), "%s", v);
         else if (strcmp(k, "WIRED_UNIT") == 0) wired_ua = (strcmp(v, "mA") != 0);
         else if (strcmp(k, "WIRED_MAX_MA") == 0) wired_max = atoi(v);
         else if (strcmp(k, "WIRELESS_NODE") == 0) snprintf(wireless_rel, sizeof(wireless_rel), "%s", v);
@@ -271,7 +260,9 @@ static bool try_load_profile(cp_hal_t *hal) {
         else if (strcmp(k, "USE_MICHARGE_STOP") == 0) allow_micharge_stop = (atoi(v) != 0);
         else if (strcmp(k, "CURRENT_SIGN_CHARGING") == 0) sign_hint = atoi(v);
     }
+    bool complete = !ferror(fp);
     fclose(fp);
+    if (!complete) return false;
 
     bool matched_any = false;
     char full[CP_MAX_PATH];
@@ -469,7 +460,6 @@ static bool infer_node_is_ua(const char *path) {
 }
 
 static void probe_generic_psy(cp_hal_t *hal) {
-    bool skip_charge_ctrl_limit = is_mca_business_battery(hal);
     char full[CP_MAX_PATH];
 
     if (!(hal->caps & HAL_CAP_WIRED_CURR)) {
@@ -477,13 +467,10 @@ static void probe_generic_psy(cp_hal_t *hal) {
             "/sys/class/power_supply/battery/constant_charge_current",
             "/sys/class/power_supply/battery/constant_charge_current_max",
             "/sys/class/power_supply/main/constant_charge_current_max",
-            "/sys/class/power_supply/battery/charge_control_limit",
+            /* charge_control_limit may be a discrete level, not a current. */
             NULL
         };
         for (int i = 0; wired_psy[i]; i++) {
-            if (skip_charge_ctrl_limit && strstr(wired_psy[i], "charge_control_limit") != NULL) {
-                continue;
-            }
             join_sysfs_path(hal, wired_psy[i], full, sizeof(full));
             if (is_writable_node(full)) {
                 snprintf(hal->wired_node, sizeof(hal->wired_node), "%s", full);
@@ -568,6 +555,8 @@ int hal_probe(cp_hal_t *hal, const cp_config_t *cfg) {
     /* Reset probed fields while preserving identity and applied tracking */
     hal->bypass_result = NULL;
     hal->caps = HAL_CAP_NONE;
+    hal->control_configured = false;
+    snprintf(hal->backend_name, sizeof(hal->backend_name), "unprobed");
     hal->wired_node[0] = '\0';
     hal->wireless_node[0] = '\0';
     hal->bypass_node[0] = '\0';
@@ -622,16 +611,15 @@ int hal_probe(cp_hal_t *hal, const cp_config_t *cfg) {
         }
         snprintf(hal->backend_name, sizeof(hal->backend_name),
                  (hal->caps != HAL_CAP_NONE) ? "override" : "override:readonly");
+        hal->control_configured = hal->caps != HAL_CAP_NONE;
         record_orig_baselines(hal);
         return 0;
     }
 
-    /* Priority 2: Built-in or community device profile (fill missing caps via auto-probe) */
+    /* A partial profile grants only its own interfaces. Never extend its
+     * write permissions with nodes discovered by name alone. */
     if (try_load_profile(hal)) {
-        if (!(hal->caps & HAL_CAP_WIRED_CURR) || !(hal->caps & HAL_CAP_WIRELESS_CURR)) {
-            probe_xiaomi_mca(hal);
-            probe_generic_psy(hal);
-        }
+        hal->control_configured = true;
         record_orig_baselines(hal);
         return 0;
     }
@@ -644,13 +632,13 @@ int hal_probe(cp_hal_t *hal, const cp_config_t *cfg) {
         snprintf(hal->backend_name, sizeof(hal->backend_name), "readonly");
     }
 
-    record_orig_baselines(hal);
+    /* Unmatched nodes remain visible for diagnostics only. */
     return 0;
 }
 
 bool hal_has_writable_control(const cp_hal_t *hal) {
     if (!hal) return false;
-    return (hal->caps != HAL_CAP_NONE);
+    return hal->control_configured && hal->caps != HAL_CAP_NONE;
 }
 
 int hal_read_source(cp_hal_t *hal, sensor_snapshot_t *out) {
@@ -872,7 +860,7 @@ int hal_apply_decision(cp_hal_t *hal, const cp_config_t *cfg, const sensor_snaps
     (void)cfg;
     if (!hal || !sens || !dec) return -1;
     hal->limit_write_failed = false;
-    if (effective_dry_run) return 0;
+    if (effective_dry_run || !hal_has_writable_control(hal)) return 0;
 
     if (sens->src == CHG_SRC_NONE || dec->state == ARB_UNPLUGGED) {
         /* Retry a failed release on subsequent disconnected samples. */
@@ -920,7 +908,7 @@ int hal_apply_decision(cp_hal_t *hal, const cp_config_t *cfg, const sensor_snaps
 }
 
 void hal_restore_defaults(cp_hal_t *hal, bool effective_dry_run) {
-    if (!hal || effective_dry_run) return;
+    if (effective_dry_run || !hal_has_writable_control(hal)) return;
     if (!hal->touched_hardware && !hal->applied_bypass && !hal->applied_stop) return;
 
     if (hal->applied_bypass) {

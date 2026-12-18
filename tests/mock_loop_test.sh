@@ -76,6 +76,13 @@ echo "-7200000" > "$SYSROOT/sys/class/power_supply/battery/current_now"
 echo "15600000" > "$SYSROOT/sys/devices/platform/soc/soc:mca_charger_thermal/wired_chg_curr"
 echo "5000000" > "$SYSROOT/sys/devices/platform/soc/soc:mca_charger_thermal/wireless_chg_curr"
 
+# Same codename, wrong model: neither MCA nor Binder discovery permits writes.
+CP_MODEL_NAME=OtherModel "$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" --once
+grep -Fq '"unverified_device": true' "$MODDIR/runtime/status.json"
+grep -Fq '"effective_dry_run": true' "$MODDIR/runtime/status.json"
+[ ! -e "$SYSROOT/mock_micharge.log" ]
+[ "$(cat "$SYSROOT/sys/devices/platform/soc/soc:mca_charger_thermal/wired_chg_curr")" = 15600000 ]
+export CP_MODEL_NAME=M332BF
 echo "=== [1/6] Launch daemon against mock warsaw sysfs ==="
 "$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" &
 DPID=$!
@@ -382,6 +389,34 @@ echo "2000000" > "$RO_SYS/sys/class/power_supply/battery/current_now"
 
 "$DAEMON_BIN" --moddir "$RO_MOD" --sysfs-root "$RO_SYS" --once
 grep -q '"auto_dry_run": true' "$RO_MOD/runtime/status.json" || { echo "FAIL: readonly backend did not auto-degrade to Dry-Run"; exit 1; }
+
+# A writable generic interface is not authorization to control hardware.
+BAT="$RO_SYS/sys/class/power_supply/battery"
+printf '3\n' > "$BAT/charge_control_limit"
+"$DAEMON_BIN" --moddir "$RO_MOD" --sysfs-root "$RO_SYS" --probe-only > "$RO_MOD/probe.json"
+grep -Fq '"wired_curr": false' "$RO_MOD/probe.json"
+printf '9500000\n' > "$BAT/constant_charge_current_max"
+printf '1\n' > "$BAT/charging_enabled"
+printf '%s\n' DRY_RUN=0 POLL_SEC=1 CHARGE_MODE=cc CC_MA=2300 > "$RO_MOD/config.conf"
+"$DAEMON_BIN" --moddir "$RO_MOD" --sysfs-root "$RO_SYS" &
+DPID=$!
+STATUS="$RO_MOD/runtime/status.json"
+for i in 1 2 3 4 5; do grep -Fq '"unverified_device": true' "$STATUS" && break; sleep 1; done
+grep -Fq '"running": true' "$STATUS"
+grep -Fq '"unverified_device": true' "$STATUS"
+grep -Fq '"effective_dry_run": true' "$STATUS"
+grep -Fq '"wired_curr": true' "$STATUS"
+grep -Fq '"manual_charge_action": "unavailable"' "$STATUS"
+printf 'stop\n' > "$RO_MOD/runtime/charge.request"
+touch "$RO_MOD/runtime/reprobe.trigger"
+for i in 1 2 3 4 5; do [ ! -f "$RO_MOD/runtime/charge.request" ] && break; sleep 1; done
+[ ! -f "$RO_MOD/runtime/charge.request" ] && [ ! -f "$RO_MOD/runtime/reprobe.trigger" ] || exit 1
+grep -Fq '"effective_dry_run": true' "$STATUS"
+[ "$(cat "$BAT/constant_charge_current_max")" = 9500000 ]
+[ "$(cat "$BAT/charging_enabled")" = 1 ]
+kill -TERM "$DPID"; wait "$DPID"; DPID=
+[ "$(cat "$BAT/charge_control_limit")" = 3 ]
+echo 'PASS: unverified writable interfaces stay read-only across a reprobe and stop request'
 
 # Probe a writable true-bypass node, then fail an actual write after probe.
 BYPASS_NODE="$RO_SYS/sys/class/power_supply/battery/test_bypass"

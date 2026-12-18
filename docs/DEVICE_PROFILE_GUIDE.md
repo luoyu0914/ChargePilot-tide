@@ -4,7 +4,9 @@ ChargePilot 支持免配置自动探测（`auto:xiaomi_mca` / `auto:generic_psy`
 
 ---
 
-## 第一步：运行只读硬件探测脚本
+## 第一步：获取只读报告
+
+在「诊断 → 设备适配中心」确认仅观察模式已生效，再在未插电、正常有线供电、无线供电（可选）时各采一次，保存本地适配报告；分享前请自行检查并脱敏。该报告用于初筛，不足以证明充电控制功能有效。以下脚本可用于补充只读数据。
 
 从 [Releases](https://github.com/luoyu0914/ChargePilot-tide/releases) 或仓库根目录获取 `probe_device.sh`，在 Root 终端执行：
 
@@ -27,7 +29,8 @@ su -c "sh /sdcard/Download/probe_device.sh"
 
 ```ini
 # ChargePilot device profile: <device> (<Brand Model>)
-# 仅填写实测可写且确实生效的节点；留空项会由运行时自动探测补全。
+# 仅填写实测可写且确实生效的节点；留空不会启用其他自动探测接口。
+MATCH_MODEL=<经核对的 ro.product.model 值>
 
 WIRED_NODE=/sys/class/power_supply/battery/constant_charge_current_max
 WIRED_UNIT=uA

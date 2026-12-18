@@ -227,7 +227,7 @@ int main(int argc, char **argv) {
 
     if (auto_dry_run) {
         telemetry_log(&tel, "WARN",
-                      "no writable charging control node detected; degraded to Dry-Run observation mode");
+                      "no configured writable control; automatic probes are observation only");
     }
 
     sensor_snapshot_t last_sens;

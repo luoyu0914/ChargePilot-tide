@@ -202,6 +202,7 @@ int telemetry_write_status(cp_telemetry_t *tel,
             "  \"running\": %s,\n"
             "  \"dry_run_config\": %s,\n"
             "  \"auto_dry_run\": %s,\n"
+            "  \"unverified_device\": %s,\n"
             "  \"effective_dry_run\": %s,\n"
             "  \"mode\": \"%s\",\n"
             "  \"state\": \"%s\",\n"
@@ -267,6 +268,7 @@ int telemetry_write_status(cp_telemetry_t *tel,
             running ? "true" : "false",
             cfg->dry_run ? "true" : "false",
             auto_dry_run ? "true" : "false",
+            !hal->control_configured && hal->caps != HAL_CAP_NONE ? "true" : "false",
             effective_dry_run ? "true" : "false",
             mode,
             state,
@@ -430,6 +432,7 @@ void telemetry_print_probe_json(const cp_hal_t *hal, const sensor_snapshot_t *se
            "  \"version\": \"%s\",\n"
            "  \"device\": \"%s\",\n"
            "  \"backend\": \"%s\",\n"
+           "  \"control_configured\": %s,\n"
            "  \"caps_mask\": %u,\n"
            "  \"wired_curr\": %s,\n"
            "  \"wireless_curr\": %s,\n"
@@ -443,7 +446,7 @@ void telemetry_print_probe_json(const cp_hal_t *hal, const sensor_snapshot_t *se
            "  \"soc\": %d,\n"
            "  \"source\": \"%s\"\n"
            "}\n",
-           CP_VERSION, e_dev, e_be, hal->caps,
+           CP_VERSION, e_dev, e_be, hal->control_configured ? "true" : "false", hal->caps,
            (hal->caps & HAL_CAP_WIRED_CURR) ? "true" : "false",
            (hal->caps & HAL_CAP_WIRELESS_CURR) ? "true" : "false",
            (hal->caps & HAL_CAP_TRUE_BYPASS) ? "true" : "false",

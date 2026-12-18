@@ -42,8 +42,8 @@ set_perm "$MODPATH/action.sh" 0 0 0755
 
 DEV=$(getprop ro.product.device 2>/dev/null)
 if [ -n "$DEV" ] && [ -f "$MODPATH/profiles/${DEV}.conf" ]; then
-  ui_print "- Matched built-in device profile: ${DEV}.conf"
+  ui_print "- Found ${DEV}.conf; model and interfaces will be checked at runtime"
 else
-  ui_print "- No exact profile for '${DEV:-unknown}'; runtime HAL auto-probe will run on boot"
+  ui_print "- No exact profile for '${DEV:-unknown}'; auto-probe alone is read-only; check Diagnostics"
 fi
 ui_print "- Open KernelSU / APatch WebUI to configure ChargePilot-tide"

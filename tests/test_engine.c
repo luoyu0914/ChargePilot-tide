@@ -677,15 +677,30 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     write_str(current_p, "-5000000");
     assert(hal_read_sensors(&hal, &sens) == 0);
 
-    /* Apply decision, simulate OEM overwrite drift -> verify auto re-assert, then restore defaults */
+    /* Generic candidates are diagnostic only, even if a caller omits Dry-Run. */
     engine_decision_t dec;
     memset(&dec, 0, sizeof(dec));
     dec.state = ARB_THERMAL;
     dec.target_ma = 4000;
-    assert(hal_apply_decision(&hal, &cfg, &sens, &dec, 100.0, false) == 0);
-
+    assert(!hal_has_writable_control(&hal));
+    assert(hal_apply_decision(&hal, &cfg, &sens, &dec, 99.0, false) == 0);
     char rb[64];
     snprintf(p, sizeof(p), "%s/sys/class/power_supply/battery/constant_charge_current_max", sys_p);
+    read_str(p, rb, sizeof(rb));
+    assert(!strcmp(rb, "9000000") && !hal.touched_hardware);
+
+    /* A partial profile must not silently acquire stop or wireless controls. */
+    char profile[512];
+    snprintf(profile, sizeof(profile), "%s/profiles", mod_p); mkdir_p(profile);
+    snprintf(profile, sizeof(profile), "%s/profiles/%s.conf", mod_p, hal.device);
+    write_str(profile, "WIRED_NODE=/sys/class/power_supply/battery/constant_charge_current_max\nWIRED_UNIT=uA\n");
+    assert(!hal_probe(&hal, &cfg) && hal_has_writable_control(&hal));
+    assert(hal.caps == HAL_CAP_WIRED_CURR && !hal.stop_node[0] && !hal.wireless_node[0]);
+    write_str(profile, "WIRED_NODE=/sys/class/power_supply/battery/constant_charge_current_max\nWIRED_UNIT=uA\n"
+                       "WIRELESS_NODE=/sys/class/power_supply/wireless/current_max\nWIRELESS_UNIT=uA\n");
+    assert(!hal_probe(&hal, &cfg) && hal_has_writable_control(&hal));
+    /* Apply decision, simulate OEM drift, then restore defaults. */
+    assert(hal_apply_decision(&hal, &cfg, &sens, &dec, 100.0, false) == 0);
     read_str(p, rb, sizeof(rb));
     assert(strcmp(rb, "4000000") == 0);
 

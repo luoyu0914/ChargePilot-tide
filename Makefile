@@ -1,4 +1,4 @@
-VERSION ?= 1.1.3
+VERSION ?= 1.2.0
 ZIP_OUT := ChargePilot-tide_v$(VERSION).zip
 
 CORE_SRCS := src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/scene.c src/telemetry.c src/app_policy.c src/app_activity.c
@@ -60,7 +60,7 @@ module/bin/charged module/bin/app-sync-parser:
 
 lint:
 	@for f in module/customize.sh module/service.sh module/uninstall.sh module/action.sh \
-	  module/META-INF/com/google/android/update-binary module/charge-control.sh module/app-sync.sh module/app-catalog.sh tests/test_app_sync.sh probe_device.sh tests/mock_loop_test.sh; do \
+	  module/META-INF/com/google/android/update-binary module/charge-control.sh module/app-sync.sh module/app-catalog.sh module/device-catalog.sh tests/test_device_catalog.sh tests/test_app_sync.sh probe_device.sh tests/mock_loop_test.sh; do \
 	  sh -n "$$f" || exit 1; \
 	done
 	@echo "PASS: all shell scripts passed sh -n"
@@ -75,6 +75,7 @@ test: lint
 	TMPDIR="$(BUILD_EXEC_DIR)" sh tests/mock_loop_test.sh "$(BUILD_EXEC_DIR)/charged_host"
 	node tests/test_webui.mjs
 	node tests/test_app_ui.mjs
+	TMPDIR="$(abspath $(BUILD_EXEC_DIR))" sh tests/test_device_catalog.sh
 	TMPDIR="$(abspath $(BUILD_EXEC_DIR))" sh tests/test_catalog.sh
 	TMPDIR="$(abspath $(BUILD_EXEC_DIR))" CC="$(HOST_CC)" sh tests/test_app_sync.sh
 	$(HOST_CC) $(HOST_CFLAGS) src/app_policy.c src/config.c tests/test_app_policy.c -lm -o "$(BUILD_EXEC_DIR)/test_app_policy"
@@ -87,7 +88,7 @@ package: daemon module/bin/app-labels.jar
 	@chmod 755 module/bin/charged module/service.sh module/uninstall.sh module/action.sh probe_device.sh 2>/dev/null || true
 	cd module && zip -r "../$(ZIP_OUT)" \
 		META-INF module.prop customize.sh service.sh uninstall.sh action.sh \
-		config.conf games.list bin/charged bin/app-sync-parser bin/app-labels.jar app-catalog.sh app-sync.sh profiles webroot charge-control.sh \
+		config.conf games.list bin/charged bin/app-sync-parser bin/app-labels.jar app-catalog.sh device-catalog.sh app-sync.sh profiles webroot charge-control.sh \
 		-x "runtime/*" "*.tmp" "*.DS_Store"
 	@ls -lh "$(ZIP_OUT)"
 

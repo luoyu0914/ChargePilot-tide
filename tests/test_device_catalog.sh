@@ -1,0 +1,52 @@
+#!/bin/sh
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+d=$(mktemp -d "${TMPDIR:-/tmp}/tide-sample.XXXXXX")
+trap 'rm -rf "$d"' EXIT
+ps=$d/sys/class/power_supply
+mkdir -p "$ps/battery" "$ps/usb" "$ps/wireless" "$ps/bms" "$ps/vendor-private"
+printf '%s\n' -3450000 > "$ps/battery/current_now"
+printf '1\n' > "$ps/usb/online"
+printf '0\n' > "$ps/wireless/online"
+printf '1\n' > "$ps/battery/mmi_charging_enable"
+printf '3\n' > "$ps/battery/charge_control_limit"
+printf 'Not charging\n' > "$ps/battery/status"
+printf 'never_collect\n' > "$ps/battery/serial_number"
+printf 'never_collect\n' > "$ps/bms/temp"
+printf '999999\n' > "$ps/vendor-private/current_now"
+chmod 444 "$ps/battery/current_now"
+CP_SYSFS_ROOT="$d" sh "$root/module/device-catalog.sh" sample > "$d/out"
+grep -Fxq "$(printf 'battery/current_now\tro\t-3450000')" "$d/out"
+grep -Fxq "$(printf 'battery/mmi_charging_enable\twbit\t1')" "$d/out"
+grep -Fxq "$(printf 'battery/charge_control_limit\twbit\t3')" "$d/out"
+grep -Fxq "$(printf 'battery/status\twbit\tNot charging')" "$d/out"
+[ "$(tail -n 1 "$d/out")" = '.' ]
+if grep -E 'never_collect|serial|vendor-private|999999' "$d/out"; then exit 1; fi
+[ "$(cat "$ps/battery/charge_control_limit")" = 3 ]
+[ "$(cat "$ps/battery/mmi_charging_enable")" = 1 ]
+echo 'PASS: bounded power-supply readings, mode bits, private attributes excluded'
+
+# All paths are simulated. A matching name never grants control permissions.
+mkdir -p "$d/sys/devices/platform/soc/soc:smart_charge" "$d/sys/class/oplus_chg/battery" "$d/sys/class/hw_power/charger/charge_data"
+printf '1\n' > "$d/sys/devices/platform/soc/soc:smart_charge/smart_bypass"
+printf '1\n' > "$d/sys/class/oplus_chg/battery/mmi_charging_enable"
+printf '0\n' > "$ps/battery/direct_charging_status"
+printf '80\n' > "$ps/battery/batt_full_capacity"
+printf '90\n' > "$ps/battery/charge_stop_level"
+printf '1\n' > "$d/sys/class/hw_power/charger/charge_data/enable_charger"
+vendor_case() {
+  printf '%s\n' "$1" > "$d/mock_brand"
+  CP_SYSFS_ROOT="$d" sh "$root/module/device-catalog.sh" sample > "$d/out"
+  grep -q '^battery/current_now' "$d/out"
+  [ "$(tail -n 1 "$d/out")" = '.' ]
+  actual=$(grep -E '^(mca|xm|oplus|vivo|samsung|pixel|huawei)/' "$d/out" | cut -f1)
+  [ "$actual" = "$2" ] || { echo "Unexpected $1 rows: $actual"; exit 1; }
+}
+vendor_case Redmi mca/smart_bypass
+vendor_case OnePlus oplus/mmi_charging_enable
+vendor_case iQOO vivo/direct_charging_status
+vendor_case SAMSUNG samsung/batt_full_capacity
+vendor_case Google pixel/charge_stop_level
+vendor_case HONOR huawei/enable_charger
+vendor_case Other ''
+echo 'PASS: six independent vendor candidate sets and generic-only fallback'

@@ -7,9 +7,11 @@
 
 开发工具：[cccodroid](https://github.com/greyoak111/cccodroid)。
 
-Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过离线 WebUI 查看电池侧功率，按全局、云控分类或单个应用设置充电策略。限流、停充和真旁路是否可用，取决于设备实际暴露的接口。
+Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过默认离线的 WebUI 查看电池侧功率，按全局、云控分类或单个应用设置充电策略。限流、停充和真旁路是否可用，取决于本地配置和设备实际暴露的接口。
 
-**[下载 v1.1.3 正式版](https://github.com/luoyu0914/ChargePilot-tide/releases/download/v1.1.3/ChargePilot-tide_v1.1.3.zip) · [所有版本](https://github.com/luoyu0914/ChargePilot-tide/releases) · [用户使用教程](docs/USER_GUIDE.md) · [离线教程 HTML](docs/USER_GUIDE.html) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/luoyu0914/ChargePilot-tide/issues)**
+**[下载 v1.2.0 正式版](https://github.com/luoyu0914/ChargePilot-tide/releases/download/v1.2.0/ChargePilot-tide_v1.2.0.zip) · [所有版本](https://github.com/luoyu0914/ChargePilot-tide/releases) · [用户使用教程](docs/USER_GUIDE.md) · [离线教程 HTML](docs/USER_GUIDE.html) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/luoyu0914/ChargePilot-tide/issues)**
+
+> **升级前请注意**：此前只靠自动探测控制充电的设备，升级后将进入仅观察模式。请在「诊断 → 设备适配中心」核对本机状态，或查看[机型适配库](https://tide.luoyi0914.cn/)。
 
 ## WebUI 界面预览
 
@@ -65,7 +67,7 @@ Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过�
    - 背光归零快路径零开销判定息屏；亮屏或 OLED AOD 场景通过 `dumpsys power` 精确区分 `Awake` 与 `Dozing`。
    - 前台游戏识别使用轻量 `dumpsys window displays`，所有子进程执行均带 2.5 秒硬超时与自动回收。
 
-6. **零依赖纯离线 KSU WebUI：概览 / 策略 / 诊断**
+6. **默认离线 KSU WebUI：概览 / 策略 / 诊断**
    - 无需外网 CDN、不常驻 HTTP 服务，通过 `ksu.exec` 读写配置、原子落盘热生效。
    - 概览的温度、温墙、电流与带正负号的功率趋势使用守护进程采样；功率为电池侧电压 × 电流，充入为正、放出为负，不代表整机功耗。旧版历史没有功率数据，不补算。
    - 概览可一次提交多项临时调整，仅覆盖选中的策略字段，不写配置。守护进程观测外部电源断开满 10 秒才清除，短时重连可保留。手动停充、热保护和 SOC 保持不会被当成断电；保护仍优先，试运行不接受临时指令。
@@ -93,12 +95,18 @@ flowchart TD
 
 ---
 
+## 设备适配中心（v1.2.0）
+
+诊断 → 设备适配中心可查看本机品牌、型号、设备代号、平台、Android 版本、内核和控制状态。默认离线。仅点击「查询机型库」时，调用系统 HTTPS 客户端向 [机型库](https://tide.luoyi0914.cn/) 发送设备代号；不发送报告、应用、配置、日志或历史。服务端能看到网络来源。没有系统 curl 或查询失败时可在浏览器手动查。按代号最多显示 10 条，逐条核对型号、系统和内核。L0 未收录、L1 已识别、L2 部分验证、L3 完整验证；完整验证也不代表所有功能可用。在线记录不能更改本机权限。
+
+「保存适配报告」只写入本机下载目录。仅观察模式下可按实际情况手动记录未插电、有线和无线样本，保留各场景最近一次。切换页面进程或身份改变会清空样本。先检查预览，再在浏览器打开 https://tide.luoyi0914.cn/submit.html 选文件并确认；收件服务暂不可用时请先保存在本机。v1.2.0 以 `tide.compat/3` 报告额外列出小米系、Oplus 系、vivo/iQOO、三星、Google、华为/荣耀的固定候选项（仅在存在时读取）。未匹配品牌仍使用通用只读采集。厂商名称用于选择读取清单，不代表已验证兼容。报告包含可选的电源接口原始读数和权限位，不证明单位、写入效果或真旁路。它不同于诊断快照，不含运行日志、应用名单、当前前台、手动覆写路径或序列号。
+
 ## 多机型 HAL 适配优先级
 
 1. **手动节点覆写**：WebUI「诊断 → 手动节点覆写」中开启 `HAL_OVERRIDE_ENABLE` 并填入自定义 sysfs 路径与单位。
-2. **机型配置文件**：自动匹配 `module/profiles/<ro.product.device>.conf`（当前内置 `warsaw.conf` 作为小米 HyperOS MCA 基准，并附 `example.conf` 模板）；缺失能力由自动探测补全。
-3. **运行时自动探测**：依次探测 `auto:xiaomi_mca` → `auto:generic_psy`（自动跳过无实际效力的 `business_battery` `charge_control_limit`，并通过写权限位过滤 `0444` 只读节点）。
-4. **安全降级**：若未发现任何可写控制节点，自动降级为 **Dry-Run 只读观测模式**，不盲写未知节点。
+2. **机型配置文件**：自动匹配 `module/profiles/<ro.product.device>.conf`（当前内置 `warsaw.conf` 作为小米 HyperOS MCA 基准，并附 `example.conf` 模板）；内置 `warsaw` 还需匹配 `M332BF` 型号。部分配置只允许其明确声明的接口。
+3. **运行时自动探测**：依次探测 `auto:xiaomi_mca` → `auto:generic_psy`（不再把含义不明确的 `charge_control_limit` 当作电流，并通过写权限位过滤 `0444` 只读节点）。
+4. **安全降级**：无可用的本地配置或手动覆写时强制仅观察，即使节点可写、在线有记录、旧配置中 `DRY_RUN=0` 也不写。此前仅靠自动探测控流的设备升级后会停止控制。已有明确手动覆写仍有优先权，升级前请核验。
 
 欢迎提交你的机型配置文件，详见 [机型适配与贡献指南](docs/DEVICE_PROFILE_GUIDE.md)。
 
@@ -126,7 +134,7 @@ sh /data/adb/modules/charge_pilot/charge-control.sh toggle
 `toggle` 读取守护进程状态，按和首页按钮相同的规则提交开始或停止请求；也可指定 `start` 或 `stop`，重复执行不会反向切换。`status` 只输出当前可执行的动作。状态过期、未插电、试运行或硬保护时不会提交命令。
 
 ### 3. 首次试用建议
-- 首次在新机型上运行，建议先在「策略 → 全局默认」开启并保存 **仅观察模式**，进入「诊断」页核对探测到的控制节点与能力表，再关闭 Dry-Run 进入正式控温。
+- 首次在新机型上运行，建议先在「策略 → 全局默认」开启并保存 **仅观察模式**，进入「诊断」页核对探测到的控制节点与能力表，只有本机已单独核验的配置才考虑关闭 Dry-Run。
 - 也可先下载 Release 中的只读探测脚本 `probe_device.sh` 在 Root Shell 中运行：
   ```sh
   sh probe_device.sh

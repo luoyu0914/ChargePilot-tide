@@ -116,7 +116,7 @@
         <div class="quick-item">
           <div>
             <div class="q-label">仅观察模式</div>
-            <div class="q-sub">只记录决策，不写充电节点</div>
+            <div class="q-sub" id="dry-policy-hint">只记录决策，不写充电节点</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="quick-dry-run" aria-label="仅观察模式">
@@ -429,6 +429,28 @@
 </details>
   </div>
   <h3 class="section-name">设备与维护</h3><div class="stack">
+<details class="fold" id="group-compat"><summary><span class="tile"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-shield"/></svg></span><span>设备适配中心</span><small id="compat-level">等待状态</small><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-arrow"/></svg></summary>
+  <div class="fold-body">
+    <div class="kv-grid" id="compat-local"></div>
+    <p class="q-sub" id="compat-policy">等待守护进程上报。探测到接口不表示已经实测。</p>
+    <p class="q-sub" id="compat-privacy">默认离线。点击查询仅向 tide.luoyi0914.cn 发送设备代号，不上传报告。结果仅供参考，不会开启控制。</p>
+    <button type="button" class="btn-ghost" id="compat-query" aria-describedby="compat-privacy" disabled>查询机型库</button>
+    <p class="q-sub" id="compat-result" role="status"></p>
+    <div id="compat-records"></div>
+    <div class="q-label">贡献机型适配</div>
+    <p class="q-sub">请先启用仅观察模式，保持正常使用，不必刻意升温或改变充电设置。按实际连接状态选择场景，稳定后各采一次。无线可跳过。</p>
+    <label class="text-field">当前场景<select id="compat-scene"><option value="none">未插电</option><option value="wired">有线充电</option><option value="wireless">无线充电</option></select></label>
+    <button type="button" class="btn-ghost" id="compat-sample" disabled>只读采集当前场景</button>
+    <button type="button" class="btn-ghost" id="compat-clear">清空本次样本</button>
+    <p class="q-sub" id="compat-progress" role="status">尚未采集。可先导出基础报告。</p>
+    <p class="q-sub">按品牌额外检查固定的厂商候选接口，仅记录权限位和受限原始读数（如电流、电压和温度）。未发现不等于不支持。场景由你标记，单位和写入效果尚未验证。样本仅在本次页面保留，同场景重采会替换旧值。</p>
+    <button type="button" class="btn-ghost" id="compat-preview" disabled>预览适配报告</button>
+    <pre class="log-box" id="compat-json" hidden></pre>
+    <button type="button" class="btn-ghost" id="compat-export" disabled>保存适配报告到下载目录</button>
+    <p class="q-sub" id="compat-saved" role="status"></p>
+    <details><summary>如何提交适配申请？</summary><p class="q-sub">在浏览器打开下方地址，选择下载目录里的适配报告，检查内容并确认提交。不是完整诊断快照。模块不会自动上传。</p><code>tide.luoyi0914.cn/submit.html</code></details>
+  </div>
+</details>
 <details class="fold" id="group-device"><summary><span class="tile"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-cpu"/></svg></span><span>设备与 HAL 能力</span><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-arrow"/></svg></summary>
 <div class="fold-body">
           <button type="button" class="btn-ghost" id="btn-reprobe">立即重新探测</button>
@@ -445,7 +467,7 @@
             <div class="toggle-row">
               <div>
                 <div class="q-label">启用手动节点覆写</div>
-                <div class="q-sub">优先级高于 Profile 与自动探测</div>
+                <div class="q-sub">仅供已核验节点和单位的高级用户。启用后将替代机型配置，可能开始实际控制硬件。</div>
               </div>
               <label class="switch">
                 <input type="checkbox" id="cfg-hal-ov-en" aria-label="启用手动节点覆写">
@@ -513,7 +535,7 @@
   <label class="session-field" id="session-row-amp" hidden><span>电流上限（A）</span><input id="session-amp" type="number" min="0.5" max="25" step="0.001" placeholder="跟随策略"></label>
   <label class="session-field" id="session-row-wall" hidden><span>日常温墙（°C）</span><input id="session-wall" type="number" min="30" max="52" step="0.1" placeholder="跟随策略"></label>
   <label class="session-field" id="session-row-mode" hidden><span>充电模式</span><select id="session-mode"><option value="">跟随策略</option><option value="thermal">动态温控</option><option value="cc">恒流</option></select></label>
-  <label class="session-field" id="session-row-bypass" hidden><span>旁路</span><select id="session-bypass"><option value="">跟随策略</option><option value="1">请求真旁路</option><option value="0">不使用日常旁路</option></select></label>
+  <label class="session-field" id="session-row-bypass" hidden><span>旁路</span><select id="session-bypass"><option value="">跟随策略</option><option id="session-bypass-option" value="1">请求真旁路</option><option value="0">不使用日常旁路</option></select></label>
   <button class="btn-primary" type="submit">应用到本次充电</button><button type="button" id="session-clear" class="btn-ghost">恢复跟随策略</button><button type="button" id="session-cancel" class="btn-ghost">取消</button>
   </form></dialog>
   <div class="toast hidden" id="toast" role="status"></div>
@@ -523,6 +545,7 @@
     <button type="button" class="btn-ghost" id="global-leave-discard">放弃修改</button>
     <button type="button" class="btn-ghost" id="global-leave-cancel">继续编辑</button>
   </dialog>
+  <script src="compat.js"></script>
   <script src="app-profiles.js"></script>
   <script src="app.js"></script>
 </body>

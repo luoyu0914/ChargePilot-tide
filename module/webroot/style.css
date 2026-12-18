@@ -214,6 +214,15 @@ th,td { vertical-align:top; padding:9px 4px; border-bottom:1px solid var(--borde
 th:first-child { width:27% } th:nth-child(2) { width:22% }
 .cap-table .badge { font-size:11px; padding:4px 6px }
 .override-body button { margin:6px 6px 0 0 }
+#group-compat>summary>.ico { height:16px }
+#group-compat .fold-body { overflow-wrap:anywhere }
+#compat-scene, #compat-json { margin-bottom:12px }
+#group-compat p { margin:6px 0 12px }
+#group-compat .btn-ghost { margin:0 0 10px }
+#group-compat code { user-select:text; -webkit-user-select:text; color:var(--accent) }
+#compat-records article { font-size:13px; line-height:1.65; white-space:pre-line; border-radius:12px; padding:12px; background:var(--soft); margin:0 0 12px }
+#compat-records article:first-line { font-weight:600; color:var(--accent) }
+#group-compat .q-label { margin-top:10px; border-top:1px solid var(--border); padding-top:14px }
 .log-box { font-size:12px; line-height:1.6; white-space:pre-wrap; word-break:break-all; overflow:auto; max-height:340px; margin:0; color:var(--muted); background:var(--soft); padding:12px; border-radius:12px }
 @media (max-width:365px) {
   body { padding-inline:11px }

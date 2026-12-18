@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        请先在 Root 终端执行只读探测脚本 `sh probe_device.sh`（不会写入任何 `/sys` 节点），并将完整输出粘贴到下方。
+        在「诊断 → 设备适配中心」保存适配报告，或在 Root 终端执行只读探测脚本 `sh probe_device.sh`。提交内容公开，请检查并删除个人信息，不要提交完整诊断日志。
 
   - type: input
     id: device
@@ -28,7 +28,7 @@ body:
   - type: textarea
     id: probe_output
     attributes:
-      label: probe_device.sh 完整输出
+      label: 适配报告 JSON 或只读探测输出
       description: 建议在**插着充电器**时运行一次 `probe_device.sh`，以便看到真实的 `current_now` 符号与充电节点值
       render: shell
     validations:

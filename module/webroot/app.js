@@ -320,7 +320,7 @@
 
   }
 
-  const UI_VERSION = "1.1.3";
+  const UI_VERSION = "1.2.0";
   const signals = {hold: "保持", tighten_upper: "实温触发收紧", tighten_forecast: "预测触发收紧", relax_candidate: "可尝试回升"};
   const outcomes = {enable_ok: "开启命令成功", disable_ok: "关闭命令成功", enable_failed: "开启失败", disable_failed: "关闭失败", none: "尚未调用"};
   const currentResults = {deferred: "等待旁路关闭，保留较低上限", idle: "未下发", observe: "仅观察", unsupported: "无可写节点", failed: "写入失败", ok: "已写入或回读一致"};
@@ -587,7 +587,9 @@
         "守护进程状态已超过 " + ageSec + " 秒未更新，可能异常退出或挂起；请前往诊断页查看日志或重启模块。";
     } else if (s.effective_dry_run) {
       banner.classList.remove("hidden");
-      $("dry-run-banner-text").textContent = s.auto_dry_run
+      $("dry-run-banner-text").textContent = s.unverified_device
+        ? "本机仅探测到候选接口，未匹配本地配置。已强制仅观察，不执行限流、停充或旁路。请查看诊断 → 设备适配中心。"
+        : s.auto_dry_run
         ? "未探测到可写充电控制节点，已自动降级为 Dry-Run 观测模式（可在诊断页配置手动覆写）。"
         : "当前已启用 Dry-Run 试运行模式：所有决策仅记录展示，不写入硬件节点。";
     } else {
@@ -630,7 +632,11 @@
     $("diag-code").textContent = "决策原因：" + (s.reason || "未上报");
     if (s.hal) {
       var bpBadge = $("badge-bypass-cap");
-      if (s.hal.true_bypass) {
+      if (s.unverified_device) {
+        bpBadge.textContent = "仅观察";
+        bpBadge.className = "badge warn";
+        $("quick-bypass-hint").textContent = "本机接口尚未确认，不会控制旁路";
+      } else if (s.hal.true_bypass) {
         bpBadge.textContent = "真旁路节点";
         bpBadge.className = "badge ok";
         $("quick-bypass-hint").textContent = "识别到有线真旁路节点";
@@ -684,8 +690,8 @@
       td1.textContent = row[0];
       var td2 = document.createElement("td");
       var sp = document.createElement("span");
-      sp.className = "badge " + (row[1] ? "ok" : "");
-      sp.textContent = row[1] ? "支持" : "无";
+      sp.className = "badge " + (row[1] ? (s.unverified_device ? "warn" : "ok") : "");
+      sp.textContent = row[1] ? (s.unverified_device ? "候选" : "已识别") : "无";
       td2.appendChild(sp);
       var td3 = document.createElement("td");
       td3.textContent = row[2];
@@ -815,6 +821,9 @@
         pill.className = "status-pill danger";
       }
       renderVersions(state.status);
+      const locked = !!state.status?.auto_dry_run;
+      $("dry-policy-hint").textContent = locked ? "系统已强制仅观察。此开关仅保存偏好，关闭也不会解除硬件保护。" : "只记录决策，不写充电节点";
+      if (compat) compat.update();
       if (!state.status) {
         $("hdr-state-pill").textContent = "暂无状态";
         $("hdr-state-pill").className = "status-pill warn";
@@ -920,6 +929,9 @@
     $("session-mode").value = s.session_mode === 1 ? "cc" : s.session_mode === 0 ? "thermal" : "";
     $("session-bypass").value = s.session_bypass === 1 ? "1" : s.session_bypass === 0 ? "0" : "";
     ["amp","wall","mode","bypass"].forEach(function(k){ $("session-row-"+k).hidden = $("session-"+k).value === ""; });
+    const canBypass = s.source === "wired" && s.hal.true_bypass === true;
+    $("session-bypass-option").disabled = !canBypass;
+
     $("session-add").value="";
     $("session-sheet").showModal();
   }
@@ -1055,6 +1067,10 @@
     $("session-clear").addEventListener("click", function () { submitSession("clear\n"); });
     $("session-form").addEventListener("submit", function (e) {
       e.preventDefault();
+      const current = state.status;
+      if ($("session-bypass").value === "1" && (current?.source !== "wired" || !current?.hal?.true_bypass)) {
+        showToast("当前没有可用的有线真旁路，请重新打开临时调整"); return;
+      }
       var payload = [["amp_ma", "amp", 1000], ["wall_deci", "wall", 10], ["mode", "mode"], ["bypass", "bypass"]].flatMap(function (f) {
         var val = $("session-" + f[1]).value;
         return val === "" ? [] : [f[0] + "=" + (f[2] ? Math.round(Number(val)*f[2]) : val)];
@@ -1114,6 +1130,7 @@
       if ($("cfg-hal-stop-bypass").checked && (!stopNode || stopNode.includes("input_suspend"))) {
         showToast("输入挂起不能作为真旁路"); return;
       }
+      if (ovEn && !window.confirm("手动覆写可能启用充电控制。请先确认节点、单位与恢复值均已在本机验证。继续保存？")) return;
       saveConfig({
         HAL_OVERRIDE_ENABLE: ovEn ? "1" : "0",
         HAL_WIRED_NODE: wNode,
@@ -1157,8 +1174,12 @@
     state: state
   };
 
+  var compat = null;
   function boot() {
     bindEvents();
+    if (window.ChargePilotCompat) {
+      compat = window.ChargePilotCompat.mount({getStatus: () => state.status, exec: execCmd, save: saveSnapshot, grid, moddir: MODDIR});
+    }
     renderChart([]);
     renderApps(appStats);
     renderVersions(null);

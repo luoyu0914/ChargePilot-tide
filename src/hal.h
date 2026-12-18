@@ -28,7 +28,8 @@ typedef struct {
     char model[64];
     char backend_name[64];          /* e.g. override / profile:warsaw / auto:xiaomi_mca / auto:generic_psy / readonly */
     char profile_used[64];
-    uint32_t caps;
+    uint32_t caps; /* detected interfaces are also useful in observation mode */
+    bool control_configured; /* matched local profile or explicit manual override */
 
     /* Wired current limit node */
     char wired_node[CP_MAX_PATH];

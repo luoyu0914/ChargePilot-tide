@@ -41,6 +41,12 @@ static void mkdir_p(const char *path) {
 }
 
 static void test_night_cross_midnight(void) {
+    assert(config_parse_hhmm("21:17:00", -1) == 1277);
+    assert(config_parse_hhmm("06:07:39", -1) == 367);
+    assert(config_parse_hhmm("21:17:60", -1) == -1);
+    assert(config_parse_hhmm("21:17:00x", -1) == -1);
+    assert(!engine_is_night_time(-1, 1380, 420));
+    assert(!engine_is_night_time(0, 0, 0));
     /* 23:00 (1380) -> 07:00 (420) */
     assert(engine_is_night_time(23 * 60, 23 * 60, 7 * 60) == true);
     assert(engine_is_night_time(23 * 60 + 59, 23 * 60, 7 * 60) == true);
@@ -105,13 +111,18 @@ static void test_arbitration_priorities(void) {
     assert(d.state == ARB_NIGHT_CAP);
     assert(d.target_ma == 2000);
 
-    /* 4. Game bypass takes precedence over night cap */
+    /* 4. Bypass keeps its priority, not a higher current than the night cap. */
+    int saved_bypass_ma = cfg.bypass_pseudo_ma;
+    cfg.bypass_pseudo_ma = 3000;
     in.now_s = 115.0;
     in.fg_pkg = "com.miHoYo.Yuanshen";
     in.soc = 50;
     d = engine_step(&eng, &cfg, &in);
     assert(d.state == ARB_BYPASS_ACTIVE);
     assert(d.want_bypass == true);
+
+    assert(d.target_ma == 2000);
+    cfg.bypass_pseudo_ma = saved_bypass_ma;
 
     /* 5. BYPASS_LOW_SOC_GUARD=1 defers bypass below 20%, with 2% hysteresis at 20% -> clears at 22% */
     in.now_s = 120.0;

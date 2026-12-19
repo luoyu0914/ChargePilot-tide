@@ -378,6 +378,22 @@ byId.get("btn-save-scenes").dispatch("click");
 await new Promise(setImmediate);
 assertSaved({ ...customScenes, DRY_RUN: "0", FUTURE_KEY: "keep=me" });
 
+// Don't silently accept an empty window or substitute the default time.
+const beforeNight = mockFs[confPath];
+byId.get('cfg-night-enable').checked = true;
+byId.get('cfg-night-start').value = '22:30:00';
+for (const end of ['', '22:30']) {
+  byId.get('cfg-night-end').value = end;
+  byId.get('btn-save-scenes').dispatch('click');
+  await new Promise(setImmediate);
+  assert.equal(mockFs[confPath], beforeNight);
+  assert.match(byId.get('toast').textContent, /夜间/);
+}
+byId.get('cfg-night-end').value = '06:20:00';
+byId.get('btn-save-scenes').dispatch('click');
+await new Promise(setImmediate);
+assertSaved({NIGHT_ENABLE:'1', NIGHT_START:'22:30', NIGHT_END:'06:20'});
+
 // Reject equal or inverted thresholds on either tab without touching the saved config.
 const validConf = mockFs[confPath];
 for (const [, id, value] of [
@@ -467,7 +483,8 @@ assert.equal(sandbox.__CP_UI__.parseHistoryCsv("1,35,36,40,4000,5000,56,thermal,
 
 // Verify Diag tab switch, log viewer, reprobe, and snapshot export
 const version = fs.readFileSync(path.join(webroot, '../module.prop'), 'utf8').match(/^version=v(.+)$/m)[1];
-const fixture = {...paused, version, global_wired_ma:25000, hal_wired_max_ma:22000, target_ma:22000,
+const fixture = {...paused, version, night_local_min: 7, night_start: 1350, night_end: 380,
+  night_max_ma: 1800, night_in_window: true, night_exception: true, global_wired_ma:25000, hal_wired_max_ma:22000, target_ma:22000,
   state:'bypass_active', source:'wired', screen:'interactive', wired_readback:22000000, thermal_step_ma:-1500,
   pred_signal:'tighten_forecast', control_temp_c:35.7, pred_horizon_s:90, thermal_limit_ma:10000, bypass_result:'enable_failed', want_bypass:true,
   reason:'game_bypass:com.private.app', fg_pkg:'com.private.app', profile_pkg:'com.private.app'};
@@ -476,6 +493,7 @@ await sandbox.__CP_UI__.pollTelemetry();
 const pairText = el => el.children.map(node => node.textContent).join('：');
 const gridText = id => byId.get(id).children.map(pairText).join(' ');
 assert.equal(byId.get('version-warning').classList.contains('hidden'), true);
+assert.match(gridText('diag-values'), /守护进程时间：00:07.*22:30–06:20.*夜间上限：1800 mA.*应用已设例外/);
 assert.match(gridText('diag-values'), /有线全局设置：25000 mA.*有线适配上限：22000 mA.*节点回读：22000 mA/);
 assert.match(gridText('diag-thermal'), /90 秒预测：36.1 °C.*温控判定温度：35.7 °C.*预测触发收紧.*本轮步进：-1500 mA/);
 assert.match(gridText('diag-bypass'), /模拟旁路.*开启失败/);

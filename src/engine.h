@@ -61,6 +61,7 @@ typedef struct {
     char profile_pkg[CP_MAX_PKG_LEN];
     char profile_category[64];
     bool profile_retained;
+    int night_local_min; /* minute used for this sample, -1 if unavailable */
     int game_grace_sec; /* remaining, 0 unless holding */
     bool session_active;
     int session_amp_ma, session_wall_deci, session_mode, session_bypass;

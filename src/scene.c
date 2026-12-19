@@ -27,24 +27,22 @@ static int read_file_line(const char *path, char *buf, size_t sz) {
     return 0;
 }
 
-static void init_tz_offset(cp_scene_t *sc) {
-    if (sc->tz_initialized) return;
-    sc->tz_offset_min = 0;
-    sc->tz_initialized = true;
-
-    char buf[32] = "";
+/* Android's date knows the system zone even in a statically linked daemon.
+ * Retry failed reads without discarding a previously valid offset. */
+static void refresh_tz_offset(cp_scene_t *sc, double now_s) {
+    char buf[32];
     const char *argv[] = {"date", "+%z", NULL};
-    if (cp_exec_capture(argv, buf, sizeof(buf)) == 0) {
-        trim_ws(buf);
-        if (strlen(buf) >= 5 && (buf[0] == '+' || buf[0] == '-')) {
-            int sign = (buf[0] == '-') ? -1 : 1;
-            int hh = (buf[1] - '0') * 10 + (buf[2] - '0');
-            int mm = (buf[3] - '0') * 10 + (buf[4] - '0');
-            if (hh >= 0 && hh <= 14 && mm >= 0 && mm < 60) {
-                sc->tz_offset_min = sign * (hh * 60 + mm);
-            }
-        }
-    }
+    sc->tz_refresh_s = now_s + 30;
+    if (cp_exec_capture_timeout(argv, buf, sizeof(buf), 500) != 0) return;
+    trim_ws(buf);
+    if (strlen(buf) != 5 || (buf[0] != '+' && buf[0] != '-') ||
+        strspn(buf + 1, "0123456789") != 4) return;
+    int hh = (buf[1] - '0') * 10 + buf[2] - '0';
+    int mm = (buf[3] - '0') * 10 + buf[4] - '0';
+    if (hh > 14 || mm > 59 || (hh == 14 && mm)) return;
+    sc->tz_offset_min = (buf[0] == '-' ? -1 : 1) * (hh * 60 + mm);
+    sc->tz_initialized = true;
+    sc->tz_refresh_s = now_s + 300;
 }
 
 void scene_init(cp_scene_t *sc, const char *sysfs_root) {
@@ -58,7 +56,6 @@ void scene_init(cp_scene_t *sc, const char *sysfs_root) {
     sc->last_screen_check_s = -1000.0;
     sc->last_fg_check_s = -1000.0;
     sc->last_fg_fallback_s = -1000.0;
-    init_tz_offset(sc);
 }
 
 double scene_monotonic_sec(void) {
@@ -329,7 +326,7 @@ const char *scene_get_fg_pkg(cp_scene_t *sc, double now_s, bool need_fg, bool re
     return sc->last_fg_pkg;
 }
 
-int scene_get_local_min_of_day(cp_scene_t *sc) {
+int scene_get_local_min_of_day(cp_scene_t *sc, double now_s, bool refresh) {
     const char *env_min = getenv("CP_MOCK_LOCAL_MIN");
     if (env_min && *env_min) {
         int m = atoi(env_min);
@@ -345,10 +342,11 @@ int scene_get_local_min_of_day(cp_scene_t *sc) {
         }
     }
 
-    time_t now = time(NULL);
-    int offset = sc ? sc->tz_offset_min : 0;
-    time_t local_sec = now + (time_t)offset * 60;
+    if (!sc) return -1;
+    if (refresh || now_s >= sc->tz_refresh_s) refresh_tz_offset(sc, now_s);
+    if (!sc->tz_initialized) return -1;
+    time_t local_sec = time(NULL) + (time_t)sc->tz_offset_min * 60;
     struct tm tmb;
-    gmtime_r(&local_sec, &tmb);
+    if (!gmtime_r(&local_sec, &tmb)) return -1;
     return tmb.tm_hour * 60 + tmb.tm_min;
 }

@@ -210,6 +210,8 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     cp_scene_t scene;
+    /* A root manager may export TZ=UTC, masking Android's own time zone. */
+    if (access("/system/bin/date", X_OK) == 0) unsetenv("TZ");
     scene_init(&scene, hal.sysfs_root);
 
     cp_app_policy_t *policy = app_policy_create(moddir);
@@ -386,7 +388,8 @@ int main(int argc, char **argv) {
         memset(&in, 0, sizeof(in));
         in.charge_request = effective_dry_run ? CHARGE_NO_ACTION : request;
         in.now_s = scene_monotonic_sec(); /* focus probe may block */
-        in.local_min_of_day = plugged ? scene_get_local_min_of_day(&scene) : 0;
+        in.local_min_of_day = plugged && cfg.night_enable ?
+            scene_get_local_min_of_day(&scene, in.now_s, reloaded || want_reprobe || last_sens.src != sens.src) : -1;
         in.src = sens.src;
         in.temp_deci_c = sens.temp_deci_c;
         in.soc = sens.soc;

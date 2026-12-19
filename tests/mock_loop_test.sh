@@ -126,6 +126,32 @@ wait_wired() {
   echo "FAIL: wired limit expected $1, got $(cat "$WIRED_NODE")"; return 1
 }
 
+# Cross midnight without unplugging. Readback comes from the next poll.
+printf '%s\n' NIGHT_ENABLE=1 NIGHT_START=22:30:00 NIGHT_END=06:20:00 NIGHT_MAX_MA=1800 >> "$MODDIR/config.conf"
+printf '1350\n' > "$SYSROOT/mock_local_min"
+wait_wired 1800000
+for _ in 1 2 3 4 5; do
+  grep -Fq '"wired_readback": 1800000' "$STATUS" && break
+  sleep 1
+done
+grep -Fq '"wired_readback": 1800000' "$STATUS"
+grep -Fq '"state": "night_cap"' "$STATUS"
+grep -Fq '"night_local_min": 1350' "$STATUS"
+grep -Fq '"night_in_window": true' "$STATUS"
+printf '0\n' > "$SYSROOT/mock_local_min"
+for _ in 1 2 3 4 5; do
+  grep -Fq '"night_local_min": 0,' "$STATUS" && break
+  sleep 1
+done
+grep -Fq '"night_local_min": 0,' "$STATUS"
+grep -Fq '"target_ma": 1800' "$STATUS"
+printf '380\n' > "$SYSROOT/mock_local_min"
+wait_wired 12000000
+grep -Fq '"night_in_window": false' "$STATUS"
+printf '720\n' > "$SYSROOT/mock_local_min"
+printf 'NIGHT_ENABLE=0\n' >> "$MODDIR/config.conf"
+echo 'PASS: night cap, next-poll readback, midnight and exact end on a live mock channel'
+
 session_request amp_ma=3000 wall_deci=410 mode=cc bypass=1
 wait_wired 3000000
 session_request amp_ma=5000 amp_ma=6000

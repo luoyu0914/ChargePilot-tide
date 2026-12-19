@@ -188,6 +188,7 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
     engine_decision_t out;
     memset(&out, 0, sizeof(out));
     out.state = ARB_UNPLUGGED;
+    out.night_local_min = in ? in->local_min_of_day : -1;
     out.target_ma = -1;
     engine_report_session(&out, NULL);
 
@@ -382,7 +383,7 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
         out.want_bypass = true;
         out.target_ma = clamp_int(cfg->bypass_pseudo_ma, 200, hw_max_ma);
         if (in->app_managed && out.target_ma > thermal_ceil_ma) out.target_ma = thermal_ceil_ma;
-        if (in->app_managed && night_active && out.target_ma > cfg->night_max_ma) out.target_ma = cfg->night_max_ma;
+        if (night_active && out.target_ma > cfg->night_max_ma) out.target_ma = cfg->night_max_ma;
         if (manual_bypass) {
             snprintf(out.reason, sizeof(out.reason), "manual_bypass");
         } else if (eng->temp_bypass_active) {

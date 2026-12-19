@@ -193,6 +193,13 @@ int telemetry_write_status(cp_telemetry_t *tel,
             plugged && wired && screen == SCREEN_INTERACTIVE ? cfg->max_ma_screen_on : 0,
             plugged ? dec->thermal_ceiling_ma : 0, plugged ? dec->thermal_limit_ma : 0,
             plugged ? dec->thermal_step_ma : 0, cfg->pred_horizon_s, bp, limit);
+    if (plugged && global->night_enable) {
+        fprintf(fp, "  \"night_local_min\": %d, \"night_start\": %d, \"night_end\": %d, "
+                "\"night_max_ma\": %d, \"night_exception\": %s, \"night_in_window\": %s,\n",
+                dec->night_local_min, global->night_start_min, global->night_end_min,
+                global->night_max_ma, cfg->night_enable ? "false" : "true",
+                engine_is_night_time(dec->night_local_min, global->night_start_min, global->night_end_min) ? "true" : "false");
+    }
     if (plugged) fprintf(fp, "  \"control_temp_c\": %.2f,\n", dec->pred.control_temp_c);
     else fputs("  \"control_temp_c\": null,\n", fp);
     fprintf(fp,

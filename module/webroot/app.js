@@ -386,6 +386,17 @@
       [["有线全局设置", ma(userWired)], ["有线适配上限", ma(s.hal_wired_max_ma)],
        ["无线全局设置", ma(userWireless)], ["无线适配上限", ma(s.hal_wireless_max_ma)]];
     if (active && wired && s.screen === "interactive") configured.push(["亮屏全局", ma(s.global_screen_ma ?? Number(cfg.MAX_MA_SCREEN_ON))], ["亮屏继承后", ma(s.policy_screen_ma)]);
+    if (active && !historical && Number.isInteger(s.night_local_min)) {
+      const clock = m => String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0");
+      const status = s.night_start === s.night_end ? "起止相同，时段为空" :
+        s.night_local_min < 0 ? "时区未取得，等待重试" : !s.night_in_window ? "时段外" :
+        s.night_exception ? "应用已设例外" : s.effective_dry_run ? "时段内 · 仅观察" :
+        s.state === "night_cap" ? "夜间封顶已参与决策" : s.target_ma > 0 && s.target_ma <= s.night_max_ma ?
+          "时段内 · 请求未超上限" : "时段内 · 请核对当前策略";
+      configured.push(["守护进程时间", s.night_local_min < 0 ? "—" : clock(s.night_local_min)],
+        ["夜间时段", clock(s.night_start) + "–" + clock(s.night_end)],
+        ["夜间上限", ma(s.night_max_ma)], ["夜间判定", status]);
+    }
     grid("diag-values", [...configured,
       [s.effective_dry_run ? "计划上限" : "模块请求上限", active ? ma(s.target_ma) : "—"],
       [historical ? "上次节点回读" : "节点回读", readback], ["限流接口", missing ? "—" : currentResults[s.limit_result]],
@@ -960,6 +971,10 @@
         CC_BYPASS_THERMAL_WALL: $("cfg-cc-bypass-wall").checked ? "1" : "0"
       };
     }
+  function nightTime(id) {
+    const v = $(id).value;
+    return /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(v) ? v.slice(0, 5) : "";
+  }
   function globalPatch() {
       return Object.assign(thermalPatch(), {
         DRY_RUN: $("quick-dry-run").checked ? "1" : "0",
@@ -982,8 +997,8 @@
         SOC_PREFER_BYPASS: $("cfg-soc-prefer-bypass").checked ? "1" : "0",
         SOC_MIN_HOLD_SEC: $("cfg-soc-hold").value,
         NIGHT_ENABLE: $("cfg-night-enable").checked ? "1" : "0",
-        NIGHT_START: $("cfg-night-start").value || "23:00",
-        NIGHT_END: $("cfg-night-end").value || "07:00",
+        NIGHT_START: nightTime("cfg-night-start") || "23:00",
+        NIGHT_END: nightTime("cfg-night-end") || "07:00",
         NIGHT_MAX_MA: $("cfg-night-ma").value
       });
 
@@ -1007,6 +1022,15 @@
       input.focus(); showToast(key === "game-grace-sec" ? "保持时长请输入 1–300 的整数秒" : "请检查温度或电流的精确输入"); return false;
     }
     var patch = globalPatch();
+    if (patch.NIGHT_ENABLE === "1") {
+      const start = nightTime("cfg-night-start"), end = nightTime("cfg-night-end");
+      if (!start || !end || start === end) {
+        $("group-night").open = true;
+        $(!start ? "cfg-night-start" : "cfg-night-end").focus();
+        showToast(!start || !end ? "请填写完整的夜间时段" : "夜间开始时间和结束时间不能相同");
+        return false;
+      }
+    }
     if (Number(patch.SOC_MIN) >= Number(patch.SOC_MAX)) { $("group-soc").open = true; $("cfg-soc-min").focus(); showToast("复充下限必须低于停充上限"); return false; }
     globalSaving = true;
     $("btn-save-scenes").disabled = true;

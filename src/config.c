@@ -62,8 +62,12 @@ static void copy_str(char *dst, size_t dst_sz, const char *src) {
 int config_parse_hhmm(const char *str, int fallback_min) {
     if (!str || !*str) return fallback_min;
     int hh = -1, mm = -1;
-    char extra = '\0';
-    if (sscanf(str, "%d:%d%c", &hh, &mm, &extra) == 2) {
+    /* Some time inputs serialize HH:MM:SS. Scheduling has minute precision. */
+    int used = 0;
+    if (sscanf(str, "%2d:%2d%n", &hh, &mm, &used) == 2) {
+        const char *rest = str + used;
+        if (*rest && !(rest[0] == ':' && rest[1] >= '0' && rest[1] <= '5' &&
+                       rest[2] >= '0' && rest[2] <= '9' && !rest[3])) return fallback_min;
         if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
             return hh * 60 + mm;
         }

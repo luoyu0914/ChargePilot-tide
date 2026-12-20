@@ -79,6 +79,18 @@ case "${1:-}" in
     done
     vendor_readings
     printf '.\n' ;;
+  oplus-extra)
+    # Local diagnostic panel only; never part of an upload. No directory scans.
+    [ "$#" = 1 ] || exit 2
+    case "$(brand | LC_ALL=C tr '[:upper:]' '[:lower:]')" in oneplus) ;; *) exit 3;; esac
+    root=${CP_SYSFS_ROOT:-}/sys/class/oplus_chg
+    for key in battery/cool_down battery/charging_enable battery/battery_fcc \
+        battery/battery_rm battery/charge_counter battery/fast_chg_type \
+        usb/fast_chg_type usb/otg_online usb/usb_online usb/usb_temp \
+        common/protocol_type common/adapter_power common/cool_down; do
+      reading "$key" "$root/$key"
+    done
+    printf '.\n' ;;
   lookup)
     [ "$#" = 2 ] || exit 2
     case "$2" in ''|unknown|*[!a-zA-Z0-9_.-]*) exit 2;; esac

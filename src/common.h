@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <time.h>
 
-#define CP_VERSION         "1.2.1"
+#define CP_VERSION         "1.3.0"
 #define CP_MODULE_ID       "charge_pilot"
 #define CP_MAX_PATH        512
 #define CP_MAX_GAMES       256
@@ -37,7 +37,8 @@ typedef enum {
     HAL_CAP_TRUE_BYPASS    = (1u << 2),
     HAL_CAP_PSEUDO_BYPASS  = (1u << 3),
     HAL_CAP_CHARGE_DISABLE = (1u << 4),
-    HAL_CAP_INPUT_SUSPEND  = (1u << 5)
+    HAL_CAP_INPUT_SUSPEND  = (1u << 5),
+    HAL_CAP_OPLUS_NATIVE   = (1u << 6) /* OEM policy, not mA or true bypass */
 } hal_caps_t;
 
 typedef enum {

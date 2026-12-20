@@ -98,7 +98,7 @@
         id('result').textContent = ''; id('records').textContent = '';
       }
       id('level').textContent = !ready ? '等待实时状态' : h.profile ? '本地配置' :
-        h.backend === 'override' ? '手动覆写' : '未匹配配置';
+        h.backend === 'oplus:pjx110:experimental' ? '一加 · 原生策略' : h.backend === 'oplus:pjx110:monitor' ? '一加 · 仅观察' : h.backend === 'override' ? '手动覆写' : '未匹配配置';
       id('query').disabled = !ready || !code || busy;
       id('sample').disabled = !ready || !s.effective_dry_run || saving || sampling;
       id('scene').disabled = sampling;
@@ -108,6 +108,8 @@
         ['平台',info.platform],['Android / 内核',[info.android,info.kernel].filter(Boolean).join(' · ') || '—'],
         ['本地后端',h.backend],['当前模式',s.effective_dry_run ? '仅观察' : '控制已启用']] : []);
       id('policy').textContent = !ready ? '请等待守护进程更新，暂不使用历史状态。' :
+        h.backend === 'oplus:pjx110:experimental' ? '原厂请求由本机策略管理，实机效果待验证。' :
+        h.backend === 'oplus:pjx110:monitor' ? '已匹配一加 PJX110，当前仅观察。自动策略及各接口状态见概览。' :
         s.unverified_device ? '未匹配本地配置，已强制仅观察。机型库记录不能解锁硬件控制。' :
         '实际探测结果见下方「设备与 HAL 能力」。探测到接口不代表已实测。';
       id('query').textContent = code && ready ? `查询机型库 · ${code}` : '查询机型库';
@@ -146,6 +148,11 @@
         update(); if (token !== epoch) return;
         if (!live(getStatus()) || !getStatus().effective_dry_run) throw Error('state');
         const values = parseSample(r);
+        if (getStatus().oplus?.matched && (getStatus().source !== scene ||
+            (scene !== 'wireless' && values['usb/online']?.[1] !== (scene === 'wired' ? '1' : '0')))) {
+          id('progress').textContent = '当前场景与电源读数不符，请等待状态更新并选择实际场景。未替换已有样本。';
+          return;
+        }
         samples[scene] = values;
         const extra = Object.keys(values).filter(k => /^(mca|xm|oplus|vivo|samsung|pixel|huawei)\//.test(k)).length;
         id('progress').textContent = '已采集：'+Object.keys(samples).map(k => scenes[k]+' '+Object.keys(samples[k]).length+' 项').join(' · ')
@@ -162,6 +169,7 @@
     });
     id('export').addEventListener('click', async () => {
       update(); if (id('export').disabled) return;
+      if (getStatus().oplus?.matched && !Object.keys(samples).length && !window.confirm('尚未采集场景，报告不包含电源读数。仍要保存基础报告？')) return;
       saving = true; update();
       try {
         await readInfo();

@@ -169,6 +169,7 @@ void hal_init(cp_hal_t *hal, const char *moddir, const char *sysfs_root_override
         if (hal->model[0] == '\0') snprintf(hal->model, sizeof(hal->model), "unknown");
     }
 
+    hal->op_scope = oplus_scope(hal->model, hal->device, hal->sysfs_root);
     hal->applied_wired_ma = -1;
     hal->applied_wireless_ma = -1;
     hal->last_bypass_assert_s = -1000.0;
@@ -570,6 +571,19 @@ int hal_probe(cp_hal_t *hal, const cp_config_t *cfg) {
     hal->has_orig_wired = false;
     hal->has_orig_wireless = false;
 
+    /* Ignore old dev.2 same-source calibrations, overrides and generic candidates. */
+    if (hal->op_scope != OP_NONE) {
+        hal->op_meter = (op_meter_t){0};
+        hal->op_watch = (op_watch_t){0};
+        hal->op_firmware[0] = 0;
+        if (hal->op_scope == OP_PJX_15_6118)
+            oplus_firmware(hal->sysfs_root, hal->op_firmware);
+        hal->op_test = (op_comparison_t){0};
+        snprintf(hal->backend_name, sizeof(hal->backend_name), "%s",
+                 hal->op_scope == OP_PJX_15_6118 ? "oplus:pjx110:monitor" : "oplus:pjx110:unmatched");
+        return 0;
+    }
+
     /* Priority 1: Manual node override */
     if (cfg->hal_override_enable) {
         char full[CP_MAX_PATH];
@@ -689,13 +703,22 @@ int hal_read_sensors(cp_hal_t *hal, sensor_snapshot_t *out) {
     return hal_finish_sample(hal, out);
 }
 
+static int battery_number(const cp_hal_t *hal, const char *path, long *value) {
+    if (hal->op_scope!=OP_PJX_15_6118) return read_long_file(path,value);
+    char text[32];
+    if (read_text_file(path,text,sizeof(text)) || !*text || strlen(text)>4 ||
+        text[strspn(text,"0123456789")]) return -1;
+    *value=strtol(text,NULL,10);
+    return 0;
+}
+
 int hal_finish_sample(cp_hal_t *hal, sensor_snapshot_t *out) {
     if (!hal || !out) return -1;
     char p[CP_MAX_PATH];
     /* Temperature (deci-Celsius) */
     long temp_raw = 0;
     join_sysfs_path(hal, "/sys/class/power_supply/battery/temp", p, sizeof(p));
-    if (read_long_file(p, &temp_raw) != 0 || temp_raw < 0 || temp_raw > 850) {
+    if (battery_number(hal,p, &temp_raw) != 0 || temp_raw < 0 || temp_raw > 850) {
         out->valid = false;
         return -1;
     }
@@ -704,10 +727,11 @@ int hal_finish_sample(cp_hal_t *hal, sensor_snapshot_t *out) {
     /* Capacity (SOC) */
     long soc_raw = 50;
     join_sysfs_path(hal, "/sys/class/power_supply/battery/capacity", p, sizeof(p));
-    if (read_long_file(p, &soc_raw) == 0) {
-        if (soc_raw < 0) soc_raw = 0;
-        if (soc_raw > 100) soc_raw = 100;
-    }
+    int soc_rc = battery_number(hal,p, &soc_raw);
+    if (hal->op_scope == OP_PJX_15_6118 && (soc_rc || soc_raw < 0 || soc_raw > 100))
+        return -1; /* Never validate the charge counter against a fallback SOC. */
+    if (soc_raw < 0) soc_raw = 0;
+    if (soc_raw > 100) soc_raw = 100;
     out->soc = (int)soc_raw;
 
     /* Voltage (normalize uV -> mV) */
@@ -720,7 +744,11 @@ int hal_finish_sample(cp_hal_t *hal, sensor_snapshot_t *out) {
     /* Linux power_supply ABI: current_now is in uA. Normalize to mA and apply polarity. */
     long curr_raw = 0;
     join_sysfs_path(hal, "/sys/class/power_supply/battery/current_now", p, sizeof(p));
-    if (read_long_file(p, &curr_raw) == 0) {
+    if (hal->op_scope != OP_NONE) {
+        oplus_sample(hal->sysfs_root, hal->op_scope == OP_PJX_15_6118,
+                     out->src == CHG_SRC_WIRED, &out->op, &out->raw_current);
+        if (out->voltage_mv < 1000 || out->voltage_mv > 20000) out->voltage_mv = 0;
+    } else if (read_long_file(p, &curr_raw) == 0) {
         out->current_valid = true;
         out->raw_current = curr_raw;
         int mag_ma = (int)labs(curr_raw / 1000);
@@ -860,6 +888,11 @@ int hal_apply_decision(cp_hal_t *hal, const cp_config_t *cfg, const sensor_snaps
     (void)cfg;
     if (!hal || !sens || !dec) return -1;
     hal->limit_write_failed = false;
+    if (hal->op_scope!=OP_NONE) {
+        if (hal->op_scope==OP_PJX_15_6118 && !effective_dry_run)
+            op_control_apply(hal,cfg,sens,dec);
+        return 0;
+    }
     if (effective_dry_run || !hal_has_writable_control(hal)) return 0;
 
     if (sens->src == CHG_SRC_NONE || dec->state == ARB_UNPLUGGED) {
@@ -908,6 +941,10 @@ int hal_apply_decision(cp_hal_t *hal, const cp_config_t *cfg, const sensor_snaps
 }
 
 void hal_restore_defaults(cp_hal_t *hal, bool effective_dry_run) {
+    if (hal && hal->op_scope!=OP_NONE) {
+        if (!effective_dry_run) op_control_release(hal);
+        return;
+    }
     if (effective_dry_run || !hal_has_writable_control(hal)) return;
     if (!hal->touched_hardware && !hal->applied_bypass && !hal->applied_stop) return;
 

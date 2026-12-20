@@ -234,7 +234,7 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
 
     /* Track both hysteresis bands even while a higher priority policy owns the output. */
     if (!cfg->bypass_temp_enable || !config_temp_bypass_valid(cfg) ||
-        in->src != CHG_SRC_WIRED || !(in->hal_caps & HAL_CAP_TRUE_BYPASS) ||
+        in->src != CHG_SRC_WIRED || (!(in->hal_caps & HAL_CAP_TRUE_BYPASS) && !in->oplus_plc) ||
         in->temp_deci_c <= cfg->bypass_temp_off_deci) {
         eng->temp_bypass_active = false;
     } else if (in->temp_deci_c >= cfg->bypass_temp_on_deci) {
@@ -362,20 +362,20 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
                     (in->app_resolved ? in->app_game_trigger : config_is_game_pkg(cfg, in->fg_pkg));
     bool session_bypass_set = session && session->bypass >= 0;
     bool session_amp = session && session->amp_ma >= 0;
-    bool session_true_bypass = session_bypass_set && session->bypass == 1 && wired &&
-                               (in->hal_caps & HAL_CAP_TRUE_BYPASS);
+    bool session_bypass_request = session_bypass_set && session->bypass == 1 && wired &&
+                               ((in->hal_caps & HAL_CAP_TRUE_BYPASS) || in->oplus_plc);
     bool fallback_current = game_hit && cfg->game_policy == GAME_POLICY_BYPASS &&
-                            in->app_resolved && !(in->hal_caps & HAL_CAP_TRUE_BYPASS) &&
+                            in->app_resolved && !in->oplus_plc && !(in->hal_caps & HAL_CAP_TRUE_BYPASS) &&
                             (!in->app_allow_pseudo || !(in->hal_caps & HAL_CAP_PSEUDO_BYPASS) ||
                              (session_bypass_set && session->bypass == 1));
     bool game_current = game_hit && !session_amp && (cfg->game_policy == GAME_POLICY_CURRENT || fallback_current) &&
-                        (in->hal_caps & HAL_CAP_WIRED_CURR);
+                        ((in->hal_caps & HAL_CAP_WIRED_CURR) || in->oplus_current);
     bool manual_bypass = wired && cfg->bypass_manual && !session_bypass_set;
-    bool bypass_req = manual_bypass || eng->temp_bypass_active ||
+    bool bypass_req = manual_bypass || (eng->temp_bypass_active && !(in->oplus_plc && session_bypass_set)) ||
                       (!session_bypass_set && game_hit && cfg->game_policy == GAME_POLICY_BYPASS && !fallback_current);
     bool grace_eligible = wired && cfg->game_bypass_grace && !cfg->dry_run &&
                           in->screen == SCREEN_INTERACTIVE && !session_bypass_set &&
-                          (in->hal_caps & (HAL_CAP_TRUE_BYPASS | HAL_CAP_PSEUDO_BYPASS));
+                          ((in->hal_caps & (HAL_CAP_TRUE_BYPASS | HAL_CAP_PSEUDO_BYPASS)) || in->oplus_plc);
     bool night_active = cfg->night_enable &&
                         engine_is_night_time(in->local_min_of_day, cfg->night_start_min, cfg->night_end_min);
     if (bypass_req && !eng->bypass_guard_active) {
@@ -475,10 +475,10 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
     if (fallback_current && !session_amp && !session_bypass_set && base_state != ARB_GAME_CAP && (in->hal_caps & HAL_CAP_WIRED_CURR)) {
         snprintf(base_reason, sizeof(base_reason), "app_no_true_bypass_limit_%dmA", base_ma);
     }
-    if (session && session->bypass == 1 && !session_true_bypass && base_state != ARB_NIGHT_CAP && base_state != ARB_GAME_CAP) {
+    if (session && session->bypass == 1 && !session_bypass_request && base_state != ARB_NIGHT_CAP && base_state != ARB_GAME_CAP) {
         snprintf(base_reason, sizeof(base_reason), "session_no_true_bypass_limit_%dmA", base_ma);
     }
-    if (eng->bypass_guard_active && (bypass_req || session_true_bypass || holding)) { /* Low SOC: slow-charge, never raise a stricter charging limit. */
+    if (eng->bypass_guard_active && (bypass_req || session_bypass_request || holding)) { /* Low SOC: slow-charge, never raise a stricter charging limit. */
         int guard_ma = clamp_int(cfg->bypass_pseudo_ma, cfg->min_safe_ma, thermal_ceil_ma);
         if (base_ma > guard_ma) base_ma = guard_ma;
         base_state = ARB_BYPASS_DEFERRED_LOW_SOC;
@@ -498,12 +498,12 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
         snprintf(out.reason, sizeof(out.reason), "game_bypass_grace");
         return out;
     }
-    if (session_true_bypass && !eng->bypass_guard_active) {
+    if (session_bypass_request && !eng->bypass_guard_active) {
         int bypass_ma = clamp_int(cfg->bypass_pseudo_ma, 200, hw_max_ma);
         out.state = ARB_BYPASS_ACTIVE;
         out.want_bypass = true;
         out.target_ma = base_ma < bypass_ma ? base_ma : bypass_ma;
-        snprintf(out.reason, sizeof(out.reason), "session_true_bypass");
+        snprintf(out.reason, sizeof(out.reason), "%s", in->oplus_plc ? "session_plc" : "session_true_bypass");
         return out;
     }
     out.state = base_state;

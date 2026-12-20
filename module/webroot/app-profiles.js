@@ -145,7 +145,7 @@
         "else [ ! -s " + oldFile + " ] || exit 73; fi; mv -f " + newFile + " " + target + ") 9<" + q(path.slice(0, path.lastIndexOf("/"))));
     } finally { await exec("rm -f " + oldFile + " " + newFile + "; rmdir " + q(dir)); }
   }
-  function mount({moddir, exec, encode, parseConfig, onGlobal, onStatus, onStats}) {
+  function mount({moddir, exec, encode, parseConfig, onGlobal, onStatus, onStats, isOplus}) {
     const id = key => document.getElementById("ap-" + key);
     const panel = id("panel"), host = id("controls"), refresh = id("refresh"), statusNode = id("status");
     function el(tag, text, className, key) {
@@ -538,7 +538,10 @@
         }, "delete");
       }
       host.append(origin, el("h3", "可调整的规则"), fieldsHost);
+      const native = isOplus?.();
+      if (native) fieldsHost.append(el("p", "一加：固定电流目标按 SuperVOOC 档位执行，始终遵守温墙。旁路使用原厂 PLC，不使用伪旁路。", "q-sub"));
       for (const [key, [title, range]] of Object.entries(fields)) {
+        if (native && ["CC_BYPASS_THERMAL_WALL","ALLOW_PSEUDO","MAX_MA_WIRELESS"].includes(key)) continue;
         if (!applicable(scope, key)) continue;
         const row = el("div", undefined, "ap-field"), short = "value-" + key, numeric = typeof range[0] === "number";
         const input = el(numeric ? "input" : "select", undefined, undefined, short);

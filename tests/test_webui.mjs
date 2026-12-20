@@ -168,6 +168,7 @@ let sample = () => ({errno:1,stdout:""});
 let lookup = () => ({errno:1,stdout:''});
 const mockExec = (cmd) => {
   executedCmds.push(cmd);
+  if (cmd.endsWith("/device-catalog.sh' oplus-extra")) return {errno:0,stdout:'battery/cool_down\tro\t0\n.\n'};
   if (cmd.endsWith("/device-catalog.sh' sample")) return sample();
   if (cmd.endsWith("/device-catalog.sh' info")) return {errno:0,stdout:'Redmi\nsun\n17\n6.6.118\n.\n'};
   if (cmd.includes("/device-catalog.sh' lookup ")) return lookup(cmd);
@@ -232,6 +233,7 @@ sandbox.window = sandbox;
 sandbox.__CP_MOCK_EXEC__ = mockExec;
 sandbox.__CP_NO_AUTOPOLL__ = true;
 
+vm.runInNewContext(fs.readFileSync(path.join(webroot,'oplus.js'),'utf8'), sandbox, {filename:'oplus.js'});
 vm.runInNewContext(compat, sandbox, {filename:'compat.js'});
 vm.runInNewContext(js, sandbox, { filename: "app.js" });
 
@@ -693,3 +695,155 @@ assert.equal(executedCmds.filter(c=>c.includes('lookup ')).length,beforeSampling
 console.log('PASS: offline compatibility center, catalog validation, stale requests and redacted export');
 
 console.log("PASS: WebUI static checks, zero-CDN audit, stale heartbeat & three-page mock ksu.exec verification!");
+
+assert.equal(byId.get('op-panel').hidden,true);
+assert.ok(!html.includes('op-apply') && !html.includes('op-check'));
+const op = k => byId.get('op-'+k);
+const study = {...fresh,device:'OP5D06L1',model:'PJX110',pid:912,ts:Math.floor(Date.now()/1000),sample_valid:true,
+  state:'unplugged',source:'none',battery_status:'Discharging',current_valid:false,raw_current:250,
+  hal:{backend:'oplus:pjx110:monitor',caps_mask:0},oplus:{matched:true,fast:0,mmi:1,unit:'unknown',raw_valid:true,
+    usb_ua:-1,usb_uv:-1,usb_online:0,limit_ua:-1,usb_status:0,poll_sec:3,estimate_ma:-1,average_ma:-1,check:'idle',counter_uah:2996000}};
+const opClick = async k => {op(k).dispatch('click');await tick()};
+const originalConfig = mockFs[confPath];
+await statusForCompat(study);
+assert.equal(op('panel').hidden,false);assert.equal(byId.get('override-details').hidden,true);
+assert.equal(byId.get('m-curr').textContent,'250');assert.equal(byId.get('m-power').textContent,'—');
+assert.equal(op('schedule').disabled,true);assert.equal(op('charge').textContent,'2996 mAh');
+await opClick('extra');assert.match(gridText('op-extra-values'),/cool_down/);
+const wiredStudy={...study,state:'thermal',source:'wired',battery_status:'Charging',raw_current:-2300,
+  oplus:{...study.oplus,usb_online:1,usb_ua:0,usb_uv:9000000,fast:1,fast_type:106,cool_down:3,otg:1,stable:4,
+    plc_status:2,plc_protocol:'VOOC[vooc]',protocol_type:7,slow_pct:50,slow_enable:1,slow_watt:12,soc_enable:1,soc_limit:80,soc_recharge:75,
+    estimate_ma:4600,average_ma:4963,window_sec:89,check:'consistent'}};
+await statusForCompat(wiredStudy);
+assert.match(op('notice').textContent,/仍报告充电/);assert.match(byId.get('m-scene').textContent,/快充标志/);
+assert.match(gridText('op-values'),/fast_chg_type：106.*cool_down：3/);
+assert.match(gridText('op-values'),/status=2.*VOOC\[vooc\].*50% \/ 12 W.*80%.*75%/);
+assert.equal(byId.get('m-power').textContent,'≈ 4.60 A');assert.equal(op('mean').textContent,'4.96 A');
+assert.equal(byId.get('m-power-label').textContent,'等效电流估算');
+assert.equal(byId.get('btn-manual-charge').disabled,true);assert.equal(byId.get('session-open').disabled,true);
+assert.doesNotMatch(gridText('op-values'),/旁路已开启|旁路已关闭|真旁路|106 W|SuperVOOC/);
+const observed = {...wiredStudy,oplus:{...wiredStudy.oplus,plc_protocol:'',protocol_type:2}};
+await statusForCompat(observed);
+assert.match(gridText('op-values'),/2 · 符合 SuperVOOC 特征/);
+assert.match(op('auto').textContent,/SuperVOOC/);
+assert.match(op('watch').textContent,/暂无可用读数/);
+assert.doesNotMatch(gridText('op-values'),/旁路已开启|旁路已关闭|100 W|106 W/);
+for (const patch of [{fast:0},{usb_online:0},{fast_type:7}]) {
+  op('values').children.length=0; // MockElement.textContent does not remove prior children.
+  await statusForCompat({...observed,oplus:{...observed.oplus,...patch}});
+  assert.match(gridText('op-values'),/原厂协议码：2/);
+  assert.doesNotMatch(gridText('op-values'),/SuperVOOC/);
+}
+const autoStudy={...observed,oplus:{...observed.oplus,watch:{samples:27,changes:0},adapter_mw:100000,
+  vooc_charging:1,chip_soc:66,firmware:'PJX110_15.0.0.860(CN01)'}};
+await statusForCompat(autoStudy);
+assert.match(op('watch').textContent,/连续 27 次 PLC 回读为 2/);
+assert.match(gridText('op-values'),/版本号一致.*适配器标称能力回读：100 W/);
+assert.ok(!op('advanced').open && !mockFs[runtime+'pjx110.compare']);
+await statusForCompat({...autoStudy,oplus:{...autoStudy.oplus,watch:{samples:28,changes:1,previous:0,soc:67,temp:298}}});
+assert.match(op('watch').textContent,/0 → 2.*67%.*29.8/);
+key('preview').dispatch('click');await tick();assert.doesNotMatch(key('json').textContent,/adapter_mw|vooc_charging|firmware|watch|860\(CN01\)/);
+const nativeBase={ready:true,available:7,armed:0,held:0,blocked:0,result:'idle',ack:0,plc_enum:false};
+const nativeStudy={...autoStudy,dry_run_config:false,oplus:{...autoStudy.oplus,native:nativeBase}};
+await statusForCompat(nativeStudy);
+assert.equal(op('control').hidden,false);assert.equal(op('arm').disabled,true);
+assert.match(op('guard').textContent,/旁路已锁定/);
+const controlPath=runtime+'pjx110.control0';
+await opClick('arm');assert.ok(!mockFs[controlPath]);
+op('consent').checked=true;op('consent').dispatch('change');await opClick('arm');
+assert.match(mockFs[controlPath],/^v2 912 [0-9]{10} 1 0 0\n$/);
+const ack=Number(mockFs[controlPath].split(' ')[2]);
+const expStudy={...nativeStudy,auto_dry_run:false,effective_dry_run:false,
+ hal:{...nativeStudy.hal,backend:'oplus:pjx110:experimental',caps_mask:64},
+ oplus:{...nativeStudy.oplus,native:{...nativeBase,ack,automatic:true,armed:2,held:2,policy_ma:1000,watt:16,vote_ma:1500,result:'readback'}}};
+await statusForCompat(expStudy);
+assert.equal(op('panel').hidden,false);assert.equal(op('release').hidden,false);assert.equal(op('options').hidden,true);
+assert.match(op('feedback').textContent,/实际效果未验证/);assert.equal(op('schedule').disabled,true);
+assert.match(byId.get('dry-run-banner-text').textContent,/原生策略/);assert.equal(byId.get('m-target').textContent,'1000 mA');
+assert.match(op('step').textContent,/16 W 档.*1500 mA.*低于原厂下限/);
+assert.equal(byId.get('session-open').disabled,false);
+byId.get('session-open').dispatch('click');assert.ok(byId.get('session-bypass-option').disabled);
+assert.ok(!byId.get('session-add-amp').disabled);byId.get('session-cancel').dispatch('click');
+await statusForCompat({...nativeStudy,source:'none',oplus:{...nativeStudy.oplus,usb_online:0,native:{...nativeBase,automatic:true}}});
+assert.ok(!op('release').hidden && op('options').hidden);assert.match(op('mode').textContent,/暂停/);
+await opClick('release');assert.match(mockFs[controlPath],/^v2 912 [0-9]{10} 0 0 0\n$/);
+await statusForCompat({...nativeStudy,oplus:{...nativeStudy.oplus,native:{...nativeBase,ack:Number(mockFs[controlPath].split(' ')[2]),result:'disabled_only'}}});
+assert.match(op('feedback').textContent,/出厂零参数/);
+await statusForCompat({...nativeStudy,oplus:{...nativeStudy.oplus,native:{...nativeBase,ready:false}}});assert.ok(op('options').hidden);
+await statusForCompat({...nativeStudy,state:'sensor_missing',sample_valid:false,oplus:{native:{automatic:true,held:2,result:'restore_pending'}}});
+assert.ok(!op('control').hidden && !op('release').hidden && op('options').hidden && op('card').hidden);
+assert.match(op('feedback').textContent,/恢复待确认/);
+console.log('PASS: PJX110 opt-in, locked PLC, current step, unplugged revoke, acknowledgement, release and fallback');
+const ota861={...nativeStudy,oplus:{...nativeStudy.oplus,firmware:'PJX110_15.0.0.861(CN01)',plc_protocol:'VOOC[vooc]',plc_status:2}};
+const otaState = native => statusForCompat({...ota861,oplus:{...ota861.oplus,native:{...nativeBase,...native}}});
+await otaState({available:0,checking:7});
+assert.match(op('guard').textContent,/连续两次读数/);assert.ok(op('options').hidden);
+await otaState({available:3, incompatible:4});
+assert.match(op('guard').textContent,/\.861 实验兼容/);assert.match(op('guard').textContent,/原值不适合恢复：上限/);
+assert.ok(!op('options').hidden);assert.match(op('guard').textContent,/可用接口：MMI、慢充/);
+await otaState({available:0,readonly:1,unreadable:6});
+assert.match(op('guard').textContent,/无写入权限：MMI/);assert.match(op('guard').textContent,/状态不允许：慢充、上限/);
+await otaState({available:15,plc_enum:true});assert.match(op('guard').textContent,/可用接口：MMI、慢充、上限、PLC/);assert.ok(!op('consent').checked);
+await statusForCompat({...ota861,oplus:{...ota861.oplus,firmware:'PJX110_15.0.0.862(CN01)'}});
+assert.ok(op('options').hidden);assert.match(op('guard').textContent,/固件未匹配/);
+console.log('PASS: .861 readiness and per-interface diagnostics; .862 stays locked');
+await statusForCompat(wiredStudy);
+key('scene').value='none';sample=()=>({errno:0,stdout:'usb/online\tro\t1\n.\n'});
+key('sample').dispatch('click');await tick();assert.match(key('progress').textContent,/不符/);
+for(const patch of [{source:'wireless'},{battery_status:'Full'},{raw_current:25},{raw_current:-2300000},
+    {oplus:{...wiredStudy.oplus,check:'inconclusive'}},{oplus:{...wiredStudy.oplus,usb_online:0}},
+    {oplus:{...wiredStudy.oplus,raw_valid:false}},{oplus:{...wiredStudy.oplus,stable:2}}]) {
+  await statusForCompat({...wiredStudy,...patch});
+  assert.equal(byId.get('m-power').textContent,'—');assert.equal(op('mean').textContent,'—');
+}
+for (const patch of [{ts:1},{ts:study.ts-20},{ts:study.ts+100},{state:'sensor_missing'},{sample_valid:false},
+    {running:false},{model:'NX729J'},{device:'warsaw'},{version:'1.3.0-dev.2'},{auto_dry_run:false},
+    {effective_dry_run:false},{hal:{...study.hal,caps_mask:1}}]) {
+  await statusForCompat({...wiredStudy,...patch});assert.equal(op('panel').hidden,true);assert.equal(op('card').hidden,true);
+}
+await statusForCompat(wiredStudy);await opClick('open');assert.equal(op('panel').open,true);
+await opClick('schedule');
+const req=mockFs[runtime+'pjx110.compare'];assert.match(req,/^912 [0-9]{10}\n$/);
+const when=Number(req.split(' ')[1]);assert.ok(when>=study.ts+50&&when<=study.ts+72);
+assert.match(op('schedule').textContent,/等待/);assert.equal(op('times').hidden,true);
+const op_comparison={on:when,state:'running',phases:[]};
+await statusForCompat({...wiredStudy,op_comparison});assert.equal(op('times').hidden,false);assert.match(op('times').textContent,/手动开/);
+assert.match(op('schedule').textContent,/取消/);
+const phases=[-2798,-640,-3279].map((raw,i)=>({raw,sec:30,states:1,n:11,temp:322,soc:63,cool:i===1?3:-2,type:106,delta_uah:i===1?8000:24000}));
+await statusForCompat({...wiredStudy,op_comparison:{on:when,state:'complete',phases}});
+assert.equal(op('compare').hidden,false);assert.match(op('result').textContent,/计划标签/);
+assert.equal(op('rows').children[1].children[2].textContent,'-640');assert.equal(op('rows').children[2].children[2].textContent,'+8000');
+assert.doesNotMatch(op('result').textContent,/三段 PLC 回读相同/);
+await statusForCompat({...observed,op_comparison:{on:when,state:'complete',phases:phases.map(p=>({...p,plc_status:2}))}});
+assert.match(op('result').textContent,/三段 PLC 回读相同/);
+key('preview').dispatch('click');await tick();assert.doesNotMatch(key('json').textContent,/delta_uah|op_comparison|cool_down|estimate_ma|counter_uah/);
+await opClick('schedule');assert.equal(mockFs[runtime+'pjx110.compare'],'912 0\n');
+await statusForCompat(wiredStudy);assert.equal(op('compare').hidden,true);
+await statusForCompat({...wiredStudy,op_comparison:{on:when,state:'timing',phases}});
+assert.equal(op('compare').hidden,true);assert.match(op('result').textContent,/无效/);
+await statusForCompat(study);assert.equal(mockFs[confPath],originalConfig);
+assert.ok(!executedCmds.some(cmd=>cmd.includes('CurrentCheck')||cmd.includes('pjx110.unit')));
+console.log('PASS: PJX110 estimates isolated, zero USB, source/expiry guards, schedule ack, results and privacy');
+
+// Check actual manager timeouts and stale callbacks, independent of the Promise test hook.
+const oldSet=sandbox.setTimeout, oldClear=sandbox.clearTimeout;
+const deadlines=new Map(), pending=[];
+sandbox.setTimeout=(fn,ms)=>{deadlines.set(fn,ms);return fn};sandbox.clearTimeout=fn=>deadlines.delete(fn);
+sandbox.ksu={exec(cmd,opts,cb){pending.push({cmd,cb,done:sandbox[cb]})}};
+async function startBridgeCheck() {
+  delete sandbox.__CP_MOCK_EXEC__;
+  try { await opClick('extra'); } finally { sandbox.__CP_MOCK_EXEC__=mockExec; }
+}
+await startBridgeCheck();assert.equal(op('extra').disabled,true);await startBridgeCheck();assert.equal(pending.length,1);
+const timeout=[...deadlines].find(([,ms])=>ms===15000)[0];timeout();await tick();
+assert.equal(op('extra').disabled,false);assert.match(op('extra-note').textContent,/超时/);assert.equal(sandbox[pending[0].cb],undefined);
+await startBridgeCheck();pending[1].done(0,'battery/battery_fcc\tro\t4778\n.\n','');await tick();
+pending[0].done(3,'','');await tick();assert.match(gridText('op-extra-values'),/4778/);
+await startBridgeCheck();await statusForCompat({...study,pid:913});pending[2].done(0,'battery/battery_fcc\tro\t4222\n.\n','');await tick();
+assert.doesNotMatch(gridText('op-extra-values'),/4222/);assert.equal(op('extra').disabled,false);
+await statusForCompat(wiredStudy);const expiry=[...deadlines].find(([,ms])=>ms>0&&ms<=15000)[0];
+sandbox.__CP_UI__.state.status.ts=1;expiry();assert.equal(op('card').hidden,true);assert.equal(byId.get('m-power').textContent,'—');
+await statusForCompat(fixture);assert.equal(op('card').hidden,true);assert.equal(byId.get('m-power-label').textContent,'电池净功率');
+assert.equal(byId.get('override-details').hidden,false);
+sandbox.setTimeout=oldSet;sandbox.clearTimeout=oldClear;delete sandbox.ksu;
+console.log('PASS: PJX110 manager busy, timeout, callback cleanup, restart, expiry and other brands');

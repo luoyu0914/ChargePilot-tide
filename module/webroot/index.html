@@ -74,13 +74,35 @@
     <div class="hero-head"><span id="m-scene">正在读取电池</span><span id="hdr-device"></span></div>
     <div class="hero-main">
       <div class="battery"><span id="m-soc">—</span><span id="charge-mark" hidden><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-bolt"/></svg></span></div>
-      <div class="watts"><span>电池净功率</span><strong id="m-power">—</strong></div>
+      <div class="watts"><span id="m-power-label">电池净功率</span><strong id="m-power">—</strong></div>
     </div>
     <div class="telemetry">
       <div><span>电池温度</span><b id="m-temp">—</b></div>
-      <div><span>电池电流</span><b id="m-curr">—</b></div>
+      <div><span id="m-curr-label">电池电流</span><b id="m-curr">—</b></div>
       <div><span>电池电压</span><b id="m-voltage">—</b></div>
     </div>
+  </article>
+  <article class="card" id="op-control" hidden>
+    <div class="card-head"><h2>一加 · 原生控制</h2><span id="op-mode" class="badge"></span></div>
+    <p id="op-step" class="q-sub"></p>
+    <p role="status" id="op-feedback"></p>
+    <p class="q-sub" id="op-guard"></p>
+    <details id="op-options"><summary>在本机启用自动策略</summary>
+      <p class="q-sub">将按全局、应用和临时设置使用可用接口。SuperVOOC 按档位调节，不保证精确电流；PLC 不代表电池隔离。慢充初始值全零时仅恢复关闭。</p>
+      <label><input type="checkbox" id="op-consent">我了解实机效果待验证，允许本固件重启、重新插线后继续按策略运行。</label>
+      <button class="btn-secondary" id="op-arm" type="button" disabled>启用自动策略</button>
+    </details>
+    <button class="btn-secondary" id="op-release" type="button" hidden>停用自动策略并恢复</button>
+  </article>
+  <article class="card" id="op-card" hidden>
+    <div class="card-head"><h2>一加 · 电量计</h2><span id="op-phase" class="badge"></span></div>
+    <div class="op-readings">
+      <div><small id="op-mean-label">区间平均</small><strong id="op-mean">—</strong></div>
+      <div><small>电量计读数</small><strong id="op-charge">—</strong></div>
+    </div>
+    <p class="q-sub" id="op-detail"></p>
+    <p class="q-sub" id="op-auto"></p>
+    <button id="op-open" type="button">查看原厂读数与核对结果 <svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-arrow"/></svg></button>
   </article>
   <article class="card control-card">
     <button type="button" id="current-rule" disabled>
@@ -336,7 +358,7 @@
         <div class="toggle-row">
           <div>
             <label for="cfg-bypass-temp-enable" class="q-label">按温度自动旁路</label>
-            <div class="q-sub">仅在有线充电且支持真旁路时生效。升至开启温度进入旁路，降至退出温度恢复充电；低电量保底和硬高温红线保护优先。</div>
+            <div class="q-sub">有线真旁路或可用的一加 PLC（须有 MMI 停充保护）可用。升至开启温度进入旁路，降至退出温度恢复充电；低电量保底和硬高温红线保护优先。</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="cfg-bypass-temp-enable">
@@ -397,6 +419,26 @@
         <div class="kv-grid" id="diag-versions"></div>
   </article>
   <h3 class="section-name">充电与策略</h3><div class="stack">
+<details class="fold" id="op-panel" hidden><summary><span class="tile"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-plug"/></svg></span><span>一加 · 充电诊断</span><small id="op-summary"></small><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-arrow"/></svg></summary>
+  <div class="fold-body">
+    <p class="q-sub">系统决定是否执行原生旁路。温度、电量等可能影响补电；充电中不等于旁路关闭，低电流也不等于旁路开启。</p>
+    <h3>自动核对</h3>
+    <p class="q-sub" id="op-watch"></p>
+    <h3>电池与有线读数</h3>
+    <div class="kv-grid" id="op-values"></div>
+    <p class="q-sub" id="op-notice"></p>
+    <details id="op-advanced"><summary>开发者工具 · 手动对照与额外读数（可选）</summary>
+    <p class="q-sub">仅安排对照时间，不自动切换。保持同一有线充电器和游戏场景，按手机时间手动切换。无需升温或充满。</p>
+    <button class="btn-secondary" type="button" id="op-schedule" disabled>生成对照时间表</button>
+    <div id="op-times" role="status" hidden></div>
+    <table id="op-compare" hidden><thead><tr><th>计划</th><th>A1 关</th><th>B 开</th><th>A2 关</th></tr></thead><tbody id="op-rows"></tbody></table>
+    <p class="q-sub" id="op-result"></p>
+    <button class="btn-ghost" type="button" id="op-extra">检查更多厂商读数</button>
+    <p class="q-sub" id="op-extra-note" role="status">仅按固定清单读取，不包含在适配报告中。</p>
+    <div id="op-extra-values" class="kv-grid"></div>
+    </details>
+  </div>
+</details>
 <details class="fold" id="group-limits"><summary><span class="tile"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-bolt"/></svg></span><span>本次充电诊断</span><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-arrow"/></svg></summary>
 <div class="fold-body">
         <p class="q-sub" id="diag-code"></p>
@@ -531,7 +573,7 @@
   <dialog id="session-sheet" aria-labelledby="session-title"><div class="card-head" id="session-title">本次临时调整</div>
   <p class="q-sub">仅覆盖选中的项目。连续断开外部电源 10 秒后清除。</p>
   <form id="session-form">
-  <label class="session-field"><span>添加调整</span><select id="session-add"><option value="">请选择</option><option value="amp">电流上限</option><option value="wall">日常温墙</option><option value="mode">充电模式</option><option value="bypass">旁路</option></select></label>
+  <label class="session-field"><span>添加调整</span><select id="session-add"><option value="">请选择</option><option id="session-add-amp" value="amp">电流上限</option><option id="session-add-wall" value="wall">日常温墙</option><option id="session-add-mode" value="mode">充电模式</option><option id="session-add-bypass" value="bypass">旁路</option></select></label>
   <label class="session-field" id="session-row-amp" hidden><span>电流上限（A）</span><input id="session-amp" type="number" min="0.5" max="25" step="0.001" placeholder="跟随策略"></label>
   <label class="session-field" id="session-row-wall" hidden><span>日常温墙（°C）</span><input id="session-wall" type="number" min="30" max="52" step="0.1" placeholder="跟随策略"></label>
   <label class="session-field" id="session-row-mode" hidden><span>充电模式</span><select id="session-mode"><option value="">跟随策略</option><option value="thermal">动态温控</option><option value="cc">恒流</option></select></label>
@@ -545,6 +587,7 @@
     <button type="button" class="btn-ghost" id="global-leave-discard">放弃修改</button>
     <button type="button" class="btn-ghost" id="global-leave-cancel">继续编辑</button>
   </dialog>
+  <script src="oplus.js"></script>
   <script src="compat.js"></script>
   <script src="app-profiles.js"></script>
   <script src="app.js"></script>

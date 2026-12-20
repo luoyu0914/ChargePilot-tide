@@ -33,14 +33,19 @@
     }, 2400);
   }
 
-  function execCmd(cmd) {
+  function execCmd(cmd, timeoutMs = 0) {
     if (typeof window.__CP_MOCK_EXEC__ === "function") {
       return Promise.resolve(window.__CP_MOCK_EXEC__(cmd));
     }
     if (typeof window.ksu !== "undefined" && typeof window.ksu.exec === "function") {
       return new Promise(function (resolve) {
         var cbName = "__cp_cb_" + Date.now() + "_" + (++state.cbSeq);
-        window[cbName] = function (errno, stdout, stderr) {
+        // A shell timeout does not guarantee that the manager calls back.
+        let timer, settled = false;
+        function finish(errno, stdout, stderr) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           try {
             delete window[cbName];
           } catch (e) {
@@ -51,12 +56,13 @@
             stdout: stdout == null ? "" : String(stdout),
             stderr: stderr == null ? "" : String(stderr)
           });
-        };
+        }
+        window[cbName] = finish;
+        if (timeoutMs > 0) timer = setTimeout(() => finish(124, "", "bridge_timeout"), timeoutMs);
         try {
           window.ksu.exec(cmd, "{}", cbName);
         } catch (err) {
-          delete window[cbName];
-          resolve({ errno: 1, stdout: "", stderr: String(err) });
+          finish(1, "", String(err));
         }
       });
     }
@@ -74,16 +80,13 @@
 
   var writeQueue = Promise.resolve();
 
-  function writeFileAtomic(path, content) {
+  function writeFileAtomic(path, content, timeoutMs = 0) {
     var b64 = toBase64(content);
     var dir = path.slice(0, path.lastIndexOf("/"));
     var cmd =
       "mkdir -p '" + dir + "' && printf '%s' '" + b64 + "' | base64 -d > '" + path + ".tmp.$$' && mv -f '" + path + ".tmp.$$' '" + path + "'";
-    writeQueue = writeQueue.then(function () {
-      return execCmd(cmd);
-    }, function () {
-      return execCmd(cmd);
-    });
+    const send = () => execCmd(cmd, timeoutMs);
+    writeQueue = writeQueue.then(send, send);
     return writeQueue;
   }
 
@@ -320,10 +323,10 @@
 
   }
 
-  const UI_VERSION = "1.2.1";
+  const UI_VERSION = "1.3.0";
   const signals = {hold: "保持", tighten_upper: "实温触发收紧", tighten_forecast: "预测触发收紧", relax_candidate: "可尝试回升"};
   const outcomes = {enable_ok: "开启命令成功", disable_ok: "关闭命令成功", enable_failed: "开启失败", disable_failed: "关闭失败", none: "尚未调用"};
-  const currentResults = {deferred: "等待旁路关闭，保留较低上限", idle: "未下发", observe: "仅观察", unsupported: "无可写节点", failed: "写入失败", ok: "已写入或回读一致"};
+  const currentResults = {step_readback:"原厂档位已回读", step_pending:"等待档位回读", no_svooc:"未下发 SuperVOOC 档位", deferred: "等待旁路关闭，保留较低上限", idle: "未下发", observe: "仅观察", unsupported: "无可写节点", failed: "写入失败", ok: "已写入或回读一致"};
   const ma = n => Number.isFinite(n) && n > 0 ? n + " mA" : "—";
   const signed = n => (n > 0 ? "+" : "") + n;
   const temp = n => Number.isFinite(n) ? n.toFixed(1) + " °C" : "—";
@@ -390,23 +393,26 @@
       const clock = m => String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0");
       const status = s.night_start === s.night_end ? "起止相同，时段为空" :
         s.night_local_min < 0 ? "时区未取得，等待重试" : !s.night_in_window ? "时段外" :
-        s.night_exception ? "应用已设例外" : s.effective_dry_run ? "时段内 · 仅观察" :
+        s.night_exception ? "应用已设例外" : s.oplus?.native?.armed ? (s.oplus.native.held & 2 ? "原厂慢充请求中" : "未下发慢充") : s.effective_dry_run ? "时段内 · 仅观察" :
         s.state === "night_cap" ? "夜间封顶已参与决策" : s.target_ma > 0 && s.target_ma <= s.night_max_ma ?
           "时段内 · 请求未超上限" : "时段内 · 请核对当前策略";
       configured.push(["守护进程时间", s.night_local_min < 0 ? "—" : clock(s.night_local_min)],
         ["夜间时段", clock(s.night_start) + "–" + clock(s.night_end)],
         ["夜间上限", ma(s.night_max_ma)], ["夜间判定", status]);
     }
+    if (!missing && !historical && s.oplus?.raw_valid)
+      configured.push(["电池电流原值", String(s.raw_current)], ["节点单位", "未标定 · 原值不换算功率"]);
     grid("diag-values", [...configured,
-      [s.effective_dry_run ? "计划上限" : "模块请求上限", active ? ma(s.target_ma) : "—"],
-      [historical ? "上次节点回读" : "节点回读", readback], ["限流接口", missing ? "—" : currentResults[s.limit_result]],
+      [s.oplus?.native?.armed ? "策略电流目标" : s.effective_dry_run ? "计划上限" : "模块请求上限", s.oplus?.native?.armed ? ma(s.oplus.native.policy_ma) : active ? ma(s.target_ma) : "—"],
+      [historical ? "上次节点回读" : "节点回读", s.oplus?.native?.armed && s.oplus.slow_enable === 1 ? s.oplus.slow_watt + " W 档" : readback], ["限流接口", missing ? "—" : currentResults[s.limit_result]],
       [missing ? "电池采样不可用" : historical ? "上次电池采样" : "电池实测", currentAvailable ? s.current_ma + " mA · " + watts + " W" : "—"]]);
     $("diag-limit-note").textContent = missing ? "采样中断，等待恢复。" : !active ? "未接电源，暂不请求电流。" :
       cap > 0 && user > cap ? `全局设置高于${channel}适配上限 ${ma(cap)}。适配上限不是实测硬件极限。` : "适配上限来自当前后端，不是实测硬件极限。";
-    const bypass = h.true_bypass ? "真旁路节点" : h.pseudo_bypass ? "模拟旁路（厂商接口）" : "无旁路接口";
+    const bypass = h.true_bypass ? "真旁路节点" : h.pseudo_bypass ? "模拟旁路（厂商接口）" :
+      s.oplus?.native?.armed & 8 ? "原厂 PLC 请求（实验）" : s.oplus?.matched ? "原生由系统管理 · 模块不接管" : "无旁路接口";
     const bool = value => value == null || missing ? "—" : value ? "是" : "否";
     const executing = missing ? "—" : s.effective_dry_run ? "仅观察" : s.applied_bypass == null ? "—" : s.applied_bypass ? bypass :
-      s.want_bypass && !h.true_bypass && !h.pseudo_bypass ? "仅请求低流" : "未开启";
+      s.oplus?.native?.armed ? "未确认 PLC 启用" : s.want_bypass && !h.true_bypass && !h.pseudo_bypass ? "仅请求低流" : "未开启";
     grid("diag-bypass", [["识别能力", bypass], ["策略请求旁路", bool(s.want_bypass)], ["守护记录", executing],
       ["游戏旁路保持", active && s.game_grace_sec > 0 && s.applied_bypass && !historical
         ? `剩余 ${s.game_grace_sec} 秒` + (s.game_grace_duration_s ? ` / 共 ${s.game_grace_duration_s} 秒` : "") : "—"],
@@ -494,6 +500,7 @@
       const [log, history] = await Promise.all([execCmd("tail -n 100 '" + LOG_PATH + "' 2>/dev/null"), execCmd("tail -n 121 '" + HISTORY_PATH + "' 2>/dev/null")]);
       const lines = log.errno ? [] : log.stdout.split(/\r?\n/).filter(Boolean);
       const status = state.status ? {...state.status} : null;
+      if (status) { delete status.op_comparison; delete status.oplus; }
       if (status && !include) {
         delete status.fg_pkg; delete status.profile_pkg;
         if (status.reason) status.reason = status.reason.split(":")[0];
@@ -574,6 +581,7 @@
       else if (s.applied_bypass) stInfo = [s.hal?.true_bypass ? "旁路节点已开启" : "模拟旁路已请求", "ok"];
       else if (s.hal && !s.hal.true_bypass && !s.hal.pseudo_bypass) stInfo = ["无旁路接口 · 低流策略", "warn"];
     }
+    if (s.oplus?.native?.armed && s.want_bypass) stInfo = [s.applied_bypass ? "原厂 PLC 状态已回读" : "PLC 请求未确认", "warn"];
     var nowSec = Math.floor(Date.now() / 1000);
     var ageSec = (s.ts && Number(s.ts) > 1000000000) ? (nowSec - Number(s.ts)) : 0;
     var stale = Boolean(s.running && (!Number.isFinite(s.ts) || s.ts <= 1000000000 || ageSec > 60 || ageSec < 0));
@@ -587,7 +595,7 @@
       pill.textContent = "守护未运行";
       pill.className = "status-pill danger";
     } else {
-      pill.textContent = s.effective_dry_run ? "仅观察" : stInfo[0];
+      pill.textContent = s.oplus?.native?.armed ? "原生策略" : s.effective_dry_run ? "仅观察" : stInfo[0];
       pill.className = "status-pill " + (s.effective_dry_run ? "warn" : stInfo[1]);
     }
 
@@ -596,9 +604,17 @@
       banner.classList.remove("hidden");
       $("dry-run-banner-text").textContent =
         "守护进程状态已超过 " + ageSec + " 秒未更新，可能异常退出或挂起；请前往诊断页查看日志或重启模块。";
+    } else if (s.oplus?.native?.armed || s.oplus?.native?.held) {
+      banner.classList.remove("hidden");
+      $("dry-run-banner-text").textContent = s.oplus.native.result === 'restore_pending' ?
+        (sampleMissing || !s.running ? '原厂设置尚未确认恢复，请核对系统充电设置。' : '原厂设置尚未确认恢复，请查看一加控制面板。') :
+        '一加原生策略 · 按全局、应用和临时设置运行。原厂档位不等于实测电流。';
     } else if (s.effective_dry_run) {
       banner.classList.remove("hidden");
-      $("dry-run-banner-text").textContent = s.unverified_device
+      $("dry-run-banner-text").textContent = s.hal?.backend === "oplus:pjx110:monitor"
+        ? "一加 PJX110 · 仅观察，当前未下发策略。自动策略状态见下方。"
+        : s.hal?.backend === "oplus:pjx110:unmatched" ? "机型或系统与 PJX110 适配范围不符。仅观察，不沿用其他固件的电流换算。"
+        : s.unverified_device
         ? "本机仅探测到候选接口，未匹配本地配置。已强制仅观察，不执行限流、停充或旁路。请查看诊断 → 设备适配中心。"
         : s.auto_dry_run
         ? "未探测到可写充电控制节点，已自动降级为 Dry-Run 观测模式（可在诊断页配置手动覆写）。"
@@ -616,8 +632,8 @@
     var w = currentAvailable && s.voltage_mv > 0 && Number.isFinite(s.power_mw) ? (s.power_mw / 1000).toFixed(1) : "--";
     $("m-voltage").textContent = sampleMissing || v === "--" ? "—" : v + " V";
     $("m-power").textContent = w === "--" ? "—" : w + " W";
-    $("m-target").textContent = !sampleMissing && s.target_ma >= 0 ? s.target_ma + " mA" : "—";
-    $("m-target-label").textContent = historical ? "上次上限" : s.effective_dry_run ? "计划上限" : "请求上限";
+    $("m-target").textContent = s.oplus?.native?.armed ? (s.oplus.native.policy_ma > 0 ? s.oplus.native.policy_ma + " mA" : "—") : !sampleMissing && s.target_ma >= 0 ? s.target_ma + " mA" : "—";
+    $("m-target-label").textContent = s.oplus?.native?.armed ? "策略目标" : historical ? "上次上限" : s.effective_dry_run ? "计划上限" : "请求上限";
     $("m-wall").textContent = sampleMissing || !s.active_wall_c ? "—" : temp(s.active_wall_c);
     const hasSoc = !sampleMissing && Number.isFinite(s.soc) && s.soc >= 0 && s.soc <= 100;
     $("m-soc").textContent = hasSoc ? s.soc : "—";
@@ -627,8 +643,8 @@
     const channel = ({wired:"有线", wireless:"无线", none:"未连接电源"})[s.source] || "电源未知";
     const scene = ({interactive:"亮屏", idle:"息屏"})[s.screen];
     const protocol = s.source !== "none" && !["Unknown", "None", "Wireless"].includes(s.protocol) && s.protocol?.replace(/_/g, " ");
-    $("m-scene").textContent = sampleMissing ? "—" : historical ? "历史读数" : [channel, protocol, scene].filter(Boolean).join(" · ");
-    const mode = s.mode === "cc" ? "恒流模式" : s.mode === "thermal" ? "动态温控" : "";
+    $("m-scene").textContent = sampleMissing ? "—" : historical ? "历史读数" : [channel, protocol, s.source === "wired" && s.oplus?.matched && s.oplus.fast === 1 && "快充标志", scene].filter(Boolean).join(" · ");
+    const mode = s.mode === "cc" ? (s.oplus?.matched ? "固定电流目标" : "恒流模式") : s.mode === "thermal" ? "动态温控" : "";
     $("overview-state").textContent = sampleMissing ? "采样中断 · 暂无实时读数" : historical ? "状态未更新 · 历史读数" : s.effective_dry_run ? "仅观察 · 未控制充电" :
       [mode, category, s.profile_retained && "锁屏保留", s.session_active && "本次临时调整"].filter(Boolean).join(" · ") || stInfo[0];
     $("m-reason").textContent = app;
@@ -643,10 +659,14 @@
     $("diag-code").textContent = "决策原因：" + (s.reason || "未上报");
     if (s.hal) {
       var bpBadge = $("badge-bypass-cap");
-      if (s.unverified_device) {
+      if (s.oplus?.native?.armed) {
+        bpBadge.textContent = "原厂接口";
+        bpBadge.className = "badge warn";
+        $("quick-bypass-hint").textContent = s.oplus.native.armed & 8 ? "PLC 按授权策略请求，是否执行由系统决定" : "PLC 不可用，游戏旁路优先时尝试游戏限流";
+      } else if (s.unverified_device) {
         bpBadge.textContent = "仅观察";
         bpBadge.className = "badge warn";
-        $("quick-bypass-hint").textContent = "本机接口尚未确认，不会控制旁路";
+        $("quick-bypass-hint").textContent = s.oplus?.matched ? "原生旁路请在游戏助手切换，模块不会代为操作" : "本机接口尚未确认，不会控制旁路";
       } else if (s.hal.true_bypass) {
         bpBadge.textContent = "真旁路节点";
         bpBadge.className = "badge ok";
@@ -695,6 +715,7 @@
       ["独立停充开关", hal.charge_disable, hal.micharge_stop ? "IMiCharge HAL" : (hal.stop_node || "未发现")],
       ["输入挂起 (非旁路)", hal.input_suspend, hal.input_suspend ? (hal.stop_node || "仅用于停充回退") : "未使用"]
     ];
+    if (s.oplus?.matched) caps.push(["SuperVOOC 档位", !!(s.oplus.native?.armed & 2), currentResults[s.limit_result] || "未请求"]);
     caps.forEach(function (row) {
       var tr = document.createElement("tr");
       var td1 = document.createElement("td");
@@ -813,8 +834,8 @@
     if (pollPending) return pollPending;
     var chartVisible = currentTab === "tab-home";
     pollPending = Promise.all([
-      execCmd("cat '" + STATUS_PATH + "' 2>/dev/null"),
-      chartVisible ? execCmd("tail -n 121 '" + HISTORY_PATH + "' 2>/dev/null") : null
+      execCmd("cat '" + STATUS_PATH + "' 2>/dev/null", 15000),
+      chartVisible ? execCmd("tail -n 121 '" + HISTORY_PATH + "' 2>/dev/null", 15000) : null
     ]).then(function (results) {
       if (results[0].stdout && results[0].stdout.trim().startsWith("{")) {
         try {
@@ -833,8 +854,14 @@
       }
       renderVersions(state.status);
       const locked = !!state.status?.auto_dry_run;
-      $("dry-policy-hint").textContent = locked ? "系统已强制仅观察。此开关仅保存偏好，关闭也不会解除硬件保护。" : "只记录决策，不写充电节点";
+      const pjx = !!state.status?.oplus?.matched;
+      $("mode-btn-cc").textContent = pjx ? "固定电流目标" : "直接恒流模式";
+      $("cfg-cc-bypass-wall").disabled = pjx;
+      if (pjx) $("cfg-cc-bypass-wall").checked = false;
+      $("dry-policy-hint").textContent = pjx ? "原生策略在概览启用。仅观察会暂停执行；一加不跳过温墙，电流目标按 SuperVOOC 档位执行。" : locked ? "系统已强制仅观察。此开关仅保存偏好，关闭也不会解除硬件保护。" : "只记录决策，不写充电节点";
       if (compat) compat.update();
+      if (opMonitor) opMonitor.update();
+      $("override-details").hidden = !!state.status?.hal?.backend?.startsWith("oplus:pjx110:");
       if (!state.status) {
         $("hdr-state-pill").textContent = "暂无状态";
         $("hdr-state-pill").className = "status-pill warn";
@@ -926,11 +953,15 @@
       $("global-leave").showModal();
     });
   }
+  function nativeSession(s, bit) {
+    const n=s?.oplus?.native;
+    return s?.version===UI_VERSION && s?.oplus?.matched && n?.automatic && n.ready && !!(n.armed & bit);
+  }
   function sessionReady(s) {
     var age = s && Math.floor(Date.now() / 1000) - Number(s.ts);
     var h = s && s.hal || {};
     return s && s.running && age >= 0 && age <= 60 && s.sample_valid !== false && !s.effective_dry_run && s.state !== "sensor_missing" &&
-      (s.source === "wired" ? h.wired_curr || h.true_bypass : s.source === "wireless" && h.wireless_curr);
+      (s.source === "wired" ? h.wired_curr || h.true_bypass || nativeSession(s,10) : s.source === "wireless" && h.wireless_curr);
   }
   function openSession() {
     var s = state.status;
@@ -940,7 +971,11 @@
     $("session-mode").value = s.session_mode === 1 ? "cc" : s.session_mode === 0 ? "thermal" : "";
     $("session-bypass").value = s.session_bypass === 1 ? "1" : s.session_bypass === 0 ? "0" : "";
     ["amp","wall","mode","bypass"].forEach(function(k){ $("session-row-"+k).hidden = $("session-"+k).value === ""; });
-    const canBypass = s.source === "wired" && s.hal.true_bypass === true;
+    const canBypass = s.source === "wired" && (s.hal.true_bypass === true || nativeSession(s,8));
+    for (const k of ["amp","mode","wall","bypass"]) {
+      $("session-add-"+k).disabled = !!s.oplus?.matched && !nativeSession(s,k==="bypass"?8:2);
+    }
+    $("session-bypass-option").textContent = s.oplus?.matched ? "请求原厂 PLC" : "请求真旁路";
     $("session-bypass-option").disabled = !canBypass;
 
     $("session-add").value="";
@@ -1092,7 +1127,11 @@
     $("session-form").addEventListener("submit", function (e) {
       e.preventDefault();
       const current = state.status;
-      if ($("session-bypass").value === "1" && (current?.source !== "wired" || !current?.hal?.true_bypass)) {
+      if (current?.oplus?.matched && ((!nativeSession(current,2) && ["amp","wall","mode"].some(k=>$("session-"+k).value)) ||
+          (!nativeSession(current,8) && $("session-bypass").value))) {
+        showToast("该原厂接口当前不可用，请重新打开临时调整"); return;
+      }
+      if ($("session-bypass").value === "1" && !nativeSession(current,8) && (current?.source !== "wired" || !current?.hal?.true_bypass)) {
         showToast("当前没有可用的有线真旁路，请重新打开临时调整"); return;
       }
       var payload = [["amp_ma", "amp", 1000], ["wall_deci", "wall", 10], ["mode", "mode"], ["bypass", "bypass"]].flatMap(function (f) {
@@ -1146,6 +1185,7 @@
       var wNode = $("cfg-hal-wired-node").value.trim();
       var wlsNode = $("cfg-hal-wls-node").value.trim();
       var stopNode = $("cfg-hal-stop-node").value.trim();
+      if (state.status?.hal?.backend?.startsWith("oplus:pjx110:")) { showToast("一加后端不使用手动节点覆写"); return; }
       if (ovEn && !wNode && !wlsNode && !stopNode) { showToast("请填写至少一个已确认的控制节点"); return; }
       if ([wNode,wlsNode,stopNode].some(function(path){return path && !/^\/sys\/[^\r\n]+$/.test(path);}) ||
           [$("cfg-hal-stop-on"), $("cfg-hal-stop-off")].some(function(el){return /[\r\n]/.test(el.value);})) {
@@ -1198,9 +1238,15 @@
     state: state
   };
 
-  var compat = null;
+  var compat = null, opMonitor = null;
   function boot() {
     bindEvents();
+    if (window.mountOplus) opMonitor = window.mountOplus({
+      getStatus: () => state.status, grid, moddir: MODDIR, version: UI_VERSION,
+      openDiagnostics: () => navigate("tab-diag"), exec: cmd => execCmd(cmd, 15000),
+      nativeRequest: (pid, stamp, on) => writeFileAtomic(MODDIR + "/runtime/pjx110.control0", `v2 ${pid} ${stamp} ${on} 0 0\n`, 15000),
+      schedule: (pid, on) => writeFileAtomic(MODDIR + "/runtime/pjx110.compare", `${pid} ${on}\n`, 15000)
+    });
     if (window.ChargePilotCompat) {
       compat = window.ChargePilotCompat.mount({getStatus: () => state.status, exec: execCmd, save: saveSnapshot, grid, moddir: MODDIR});
     }
@@ -1208,7 +1254,7 @@
     renderApps(appStats);
     renderVersions(null);
     if (window.ChargePilotProfiles) {
-      profiles = window.ChargePilotProfiles.mount({ moddir: MODDIR, exec: execCmd, encode: toBase64, parseConfig: parseConfigText, onStats: renderApps, onGlobal: function () { navigate("tab-thermal"); } });
+      profiles = window.ChargePilotProfiles.mount({ isOplus: () => !!state.status?.oplus?.matched, moddir: MODDIR, exec: execCmd, encode: toBase64, parseConfig: parseConfigText, onStats: renderApps, onGlobal: function () { navigate("tab-thermal"); } });
     }
     loadInitialConfig().then(function () {
       return pollTelemetry();

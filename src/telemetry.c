@@ -151,6 +151,12 @@ int telemetry_write_status(cp_telemetry_t *tel,
         !(wired ? hal->wired_node[0] : hal->wireless_node[0]) ? "unsupported" :
         hal->limit_write_failed ? "failed" :
         wired && !dec->want_bypass && hal->applied_bypass && hal->applied_wired_ma != dec->target_ma ? "deferred" : "ok";
+    const op_control_t *op=&hal->op_control;
+    if (wired && op->automatic && !effective_dry_run) {
+        limit=(op->blocked&OP_SLOW) ? "failed" : !(op->armed&OP_SLOW) ? "unsupported" :
+              !op->policy_ma ? "idle" : !(op->held&OP_SLOW) ? "no_svooc" :
+              op->lease[OP_SLOW_SLOT].pending ? "step_pending" : "step_readback";
+    }
     const char *mode = charge_mode_name(dec->session_mode >= 0 ? (charge_mode_t)dec->session_mode : cfg->charge_mode);
     const char *state = running ? arb_state_name(dec->state) : "stopped";
     const char *signal = plugged ? pred_signal_name(dec->pred.signal) : "none";
@@ -193,6 +199,58 @@ int telemetry_write_status(cp_telemetry_t *tel,
             plugged && wired && screen == SCREEN_INTERACTIVE ? cfg->max_ma_screen_on : 0,
             plugged ? dec->thermal_ceiling_ma : 0, plugged ? dec->thermal_limit_ma : 0,
             plugged ? dec->thermal_step_ma : 0, cfg->pred_horizon_s, bp, limit);
+    if (!valid && hal->op_scope == OP_PJX_15_6118 && (op->held || op->automatic)) {
+        /* Revoke-only UI: never publish a stale measurement as a live sample. */
+        fprintf(fp, "  \"oplus\": {\"native\":{\"held\":%u,\"automatic\":%s,\"ack\":%ld,\"result\":\"%s\"}},\n",
+                op->held,op->automatic?"true":"false",op->ack,op->held?"restore_pending":"paused");
+    }
+    if (hal->op_scope != OP_NONE && valid) {
+        const op_sample_t *o = &sens->op;
+        const op_watch_t *w = &hal->op_watch;
+        const op_control_t *c = &hal->op_control;
+        fprintf(fp, "  \"oplus\": {\"poll_sec\": %d, \"matched\": %s, \"unit\": \"unknown\", \"raw_valid\": %s, "
+                "\"fast\": %d, \"mmi\": %d, \"usb_status\": %d, \"usb_online\": %d, "
+                "\"usb_uv\": %d, \"usb_ua\": %d, \"limit_ua\": %d, "
+                "\"cool_down\": %d, \"fast_type\": %d, \"otg\": %d, \"rm\": %d, \"fcc\": %d, "
+                "\"counter_uah\": %d, \"bypass_battery\": %d, \"bypass_vendor\": %d, \"bypass_common\": %d, "
+                "\"plc_protocol\": \"%s\", \"plc_status\": %d, \"protocol_type\": %d, "
+                "\"firmware\": \"%s\", \"vooc_charging\": %d, \"adapter_mw\": %d, \"chip_soc\": %d, "
+                "\"native\":{\"ready\":%s,\"available\":%u,\"armed\":%u,\"held\":%u,\"blocked\":%u,"
+                "\"automatic\":%s,\"policy_ma\":%d,\"vote_ma\":%d,"
+                "\"checking\":%u,\"unreadable\":%u,\"readonly\":%u,\"incompatible\":%u,"
+                "\"ack\":%ld,\"result\":\"%s\",\"pct\":%d,\"watt\":%d,\"plc_enum\":%s,\"slow_disabled_only\":%s}, "
+                "\"watch\": {\"samples\": %u, \"changes\": %u, \"previous\": %d, \"soc\": %d, \"temp\": %d}, "
+                "\"slow_pct\": %d, \"slow_watt\": %d, \"slow_enable\": %d, \"slow_limit\": %d, "
+                "\"soc_enable\": %d, \"soc_limit\": %d, \"soc_recharge\": %d, "
+                "\"estimate_ma\": %d, \"average_ma\": %d, \"window_sec\": %d, \"stable\": %d, \"check\": \"%s\"},\n",
+                cfg->poll_sec, hal->op_scope == OP_PJX_15_6118 ? "true" : "false", o->raw_valid ? "true" : "false",
+                o->fast, o->mmi, o->usb_status, o->usb_online, o->usb_uv, o->usb_ua, o->limit_ua,
+                o->cool_down, o->fast_type, o->otg, o->rm, o->fcc, o->counter_uah,
+                o->bypass_battery, o->bypass_vendor, o->bypass_common, o->plc_protocol, o->plc_status, o->protocol_type,
+                hal->op_firmware, o->vooc_charging, o->adapter_mw, o->chip_soc,
+                c->ready?"true":"false", c->available, c->armed, c->held, c->blocked,
+                c->automatic?"true":"false", c->policy_ma, c->vote_ma,
+                c->checking, c->unreadable, c->readonly, c->incompatible, c->ack,
+                c->result?c->result:"locked", c->pct, c->watt, c->ready && c->plc_off>=0?"true":"false",
+                c->slow_disabled_only?"true":"false", w->samples, w->changes, w->previous_code, w->change_soc, w->change_temp,
+                o->slow_pct, o->slow_watt, o->slow_enable, o->slow_limit, o->soc_enable, o->soc_limit, o->soc_recharge,
+                o->estimate_ma, o->average_ma, o->window_sec, o->stable, o->check);
+    }
+    if (valid && hal->op_scope == OP_PJX_15_6118 && hal->op_test.state) {
+        const op_comparison_t *t = &hal->op_test;
+        fprintf(fp, "  \"op_comparison\": {\"on\": %ld, \"state\": \"%s\", \"phases\": [", t->on, t->state);
+        for (int i=0; i<3; i++) {
+            const op_phase_t *p = &t->phase[i];
+            fprintf(fp, "%s{\"n\":%d,\"sec\":%d,\"raw\":%d,\"soc\":%d,\"temp\":%d,\"states\":%u,"
+                        "\"cool\":%d,\"type\":%d,\"plc_protocol\":\"%s\",\"plc_status\":%d,\"bypass_battery\":%d,"
+                        "\"bypass_vendor\":%d,\"bypass_common\":%d,\"delta_uah\":", i ? "," : "", p->count, p->span, p->raw,
+                        p->soc, p->temp, p->states, p->cool, p->fast_type, p->plc_protocol, p->plc_status,
+                        p->bypass_battery, p->bypass_vendor, p->bypass_common);
+            if (p->counter_valid) fprintf(fp, "%d", p->delta_uah); else fputs("null", fp);
+            fputc('}', fp);
+        }
+        fputs("]},\n", fp);
+    }
     if (plugged && global->night_enable) {
         fprintf(fp, "  \"night_local_min\": %d, \"night_start\": %d, \"night_end\": %d, "
                 "\"night_max_ma\": %d, \"night_exception\": %s, \"night_in_window\": %s,\n",
@@ -275,7 +333,7 @@ int telemetry_write_status(cp_telemetry_t *tel,
             running ? "true" : "false",
             cfg->dry_run ? "true" : "false",
             auto_dry_run ? "true" : "false",
-            !hal->control_configured && hal->caps != HAL_CAP_NONE ? "true" : "false",
+            (hal->op_scope != OP_NONE || (!hal->control_configured && hal->caps != HAL_CAP_NONE)) ? "true" : "false",
             effective_dry_run ? "true" : "false",
             mode,
             state,

@@ -50,3 +50,13 @@ vendor_case Google pixel/charge_stop_level
 vendor_case HONOR huawei/enable_charger
 vendor_case Other ''
 echo 'PASS: six independent vendor candidate sets and generic-only fallback'
+
+printf 'OnePlus\n' > "$d/mock_brand"
+printf '3\n' > "$d/sys/class/oplus_chg/battery/cool_down"
+printf '1234\n' > "$d/sys/class/oplus_chg/battery/serial_number"
+CP_SYSFS_ROOT="$d" sh "$root/module/device-catalog.sh" oplus-extra > "$d/out"
+grep -Fxq "$(printf 'battery/cool_down\twbit\t3')" "$d/out"
+[ "$(wc -l < "$d/out")" -eq 2 ]
+CP_SYSFS_ROOT="$d" sh "$root/module/device-catalog.sh" sample > "$d/out"
+if grep -E 'cool_down|serial_number' "$d/out"; then exit 1; fi
+echo 'PASS: PJX local extra readings are separate from uploadable samples'

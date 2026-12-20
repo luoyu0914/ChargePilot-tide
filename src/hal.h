@@ -4,6 +4,8 @@
 #include "common.h"
 #include "config.h"
 #include "engine.h"
+#include "oplus.h"
+#include "op_control.h"
 
 typedef struct {
     bool valid;
@@ -12,7 +14,8 @@ typedef struct {
     int soc;              /* 0..100 */
     int voltage_mv;       /* mV */
     long raw_current;     /* raw value from battery/current_now */
-    bool current_valid;   /* current_now read succeeded */
+    op_sample_t op;
+    bool current_valid;   /* current_now is usable in mA */
     int charge_ma;        /* normalized positive charging current (mA), negative if discharging */
     int power_mw;         /* estimated battery-side power (mW) */
     char status[32];      /* Charging / Discharging / Full / Not charging */
@@ -26,6 +29,12 @@ typedef struct {
     char moddir[CP_MAX_PATH];
     char device[64];
     char model[64];
+    op_scope_t op_scope;
+    op_watch_t op_watch;
+    op_control_t op_control;
+    char op_firmware[OP_FIRMWARE_SIZE];
+    op_meter_t op_meter; /* memory only, reset on disconnect/reprobe/invalid sample */
+    op_comparison_t op_test; /* explicitly scheduled, never grants a control capability */
     char backend_name[64];          /* e.g. override / profile:warsaw / auto:xiaomi_mca / auto:generic_psy / readonly */
     char profile_used[64];
     uint32_t caps; /* detected interfaces are also useful in observation mode */
@@ -72,6 +81,11 @@ typedef struct {
     bool touched_hardware;
 } cp_hal_t;
 
+void op_plc_enum(cp_hal_t *h);
+void op_control_start(cp_hal_t *h);
+void op_control_poll(cp_hal_t *h, const cp_config_t *cfg, const sensor_snapshot_t *s);
+void op_control_apply(cp_hal_t *h, const cp_config_t *cfg, const sensor_snapshot_t *s, const engine_decision_t *d);
+void op_control_release(cp_hal_t *h);
 void hal_init(cp_hal_t *hal, const char *moddir, const char *sysfs_root_override);
 int hal_probe(cp_hal_t *hal, const cp_config_t *cfg);
 bool hal_has_writable_control(const cp_hal_t *hal);

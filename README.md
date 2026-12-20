@@ -9,7 +9,7 @@
 
 Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过默认离线的 WebUI 查看电池侧功率，按全局、云控分类或单个应用设置充电策略。限流、停充和真旁路是否可用，取决于本地配置和设备实际暴露的接口。
 
-**[下载 v1.2.1 正式版](https://github.com/luoyu0914/ChargePilot-tide/releases/download/v1.2.1/ChargePilot-tide_v1.2.1.zip) · [所有版本](https://github.com/luoyu0914/ChargePilot-tide/releases) · [用户使用教程](docs/USER_GUIDE.md) · [离线教程 HTML](docs/USER_GUIDE.html) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/luoyu0914/ChargePilot-tide/issues)**
+**[下载 v1.3.0 正式版](https://github.com/luoyu0914/ChargePilot-tide/releases/download/v1.3.0/ChargePilot-tide_v1.3.0.zip) · [所有版本](https://github.com/luoyu0914/ChargePilot-tide/releases) · [用户使用教程](docs/USER_GUIDE.md) · [离线教程 HTML](docs/USER_GUIDE.html) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/luoyu0914/ChargePilot-tide/issues)**
 
 > **升级前请注意**：此前只靠自动探测控制充电的设备，升级后将进入仅观察模式。请在「诊断 → 设备适配中心」核对本机状态，或查看[机型适配库](https://tide.luoyi0914.cn/)。
 
@@ -101,6 +101,12 @@ flowchart TD
 
 「保存适配报告」只写入本机下载目录。仅观察模式下可按实际情况手动记录未插电、有线和无线样本，保留各场景最近一次。切换页面进程或身份改变会清空样本。先检查预览，再在浏览器打开 https://tide.luoyi0914.cn/submit.html 选文件并确认；收件服务暂不可用时请先保存在本机。v1.2.0 以 `tide.compat/3` 报告额外列出小米系、Oplus 系、vivo/iQOO、三星、Google、华为/荣耀的固定候选项（仅在存在时读取）。未匹配品牌仍使用通用只读采集。厂商名称用于选择读取清单，不代表已验证兼容。报告包含可选的电源接口原始读数和权限位，不证明单位、写入效果或真旁路。它不同于诊断快照，不含运行日志、应用名单、当前前台、手动覆写路径或序列号。
 
+## 一加 PJX110 实验性原生控制（v1.3.0）
+
+[一加实测与使用说明](docs/PJX110.md) · 完整匹配 OnePlus / PJX110 / OP5D06L1 / pineapple / Android 15 / 6.1.118 时显示专属面板，默认只读。仅在识别为 `PJX110_15.0.0.860(CN01)`（驱动参考版）或 `PJX110_15.0.0.861(CN01)`（实机只读反馈，额外核对两次原始设置）且本机检查通过时，可在概览的「一加 · 原生控制」一次启用自动策略。再次插线或重启时，按本机偏好重新检测，不重放手动停充。只有 PLC 旁路额外要求内核提供可核实的状态枚举。没有运行脚本、切换开关或提交报告的日常前置要求。有线稳定充入后自动比较电量计变化和电流原值积分，区分即时估算、区间平均与原始读数。不再用同源的 Android 电流接口确认单位；不把估算填入正式电流、功率、历史或策略。正常插线后自动观察 PLC 变化、快充及原生设置。诊断页折叠保留开发者手动对照，不依据回读认定供电路径。
+
+型号或设备代号命中这一范围时先锁定只读，不继承旧换算、手动覆写、其他 Profile 或自动探测到的控制能力。一加与小米共用首页、全局、应用、游戏、夜间和临时调整。策略按 mA 计算，一加执行层在 SuperVOOC 下请求原厂档位（名义下限 1500 mA，2000 mA 对应 22 W 档），并独立使用 MMI、SOC 和 PLC 接口，遵循原厂温控、电池保护、系统投票及恢复租约；不提供精确 mA 限流，不把 PLC 回读称为真旁路。当前真实硬件尚未验证，实验授权不等于机型库验证。其他机型沿用下述优先级。
+
 ## 多机型 HAL 适配优先级
 
 1. **手动节点覆写**：WebUI「诊断 → 手动节点覆写」中开启 `HAL_OVERRIDE_ENABLE` 并填入自定义 sysfs 路径与单位。
@@ -170,7 +176,7 @@ sh /data/adb/modules/charge_pilot/charge-control.sh toggle
 
 ## 从源码编译与测试
 
-在 Linux（如 Ubuntu/Debian）上安装 `gcc-aarch64-linux-gnu`、`binutils-aarch64-linux-gnu`、`zip` 与 `node` 后：
+在 Linux（如 Ubuntu/Debian）上安装 `gcc-aarch64-linux-gnu`、`binutils-aarch64-linux-gnu`、`zip`、Node.js 和 Python 3 后运行下列命令。一加电量计核对已内置在守护进程中，不依赖额外的 Java 工具。
 
 ```sh
 # 1. 运行脚本语法检查、C 单元测试、60 点温度回归、闭环 mock 与 WebUI 自动化测试

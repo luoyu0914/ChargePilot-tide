@@ -73,6 +73,29 @@ static bool take_session_request(const char *path, const char *claimed, bool acc
     return applied;
 }
 
+/* A local comparison request contains this daemon's PID and an epoch second.
+ * It is not a charge.request, never provides a path and never changes policy. */
+static void take_oplus_request(const char *path, const char *claimed, op_comparison_t *test,
+                               long now, double boot, bool wired) {
+    if (rename(path, claimed)) return;
+    int fd = open(claimed, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+        struct stat st;
+        char buf[48];
+        if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < (off_t)sizeof(buf) &&
+            read(fd, buf, sizeof(buf)) == st.st_size) {
+            buf[st.st_size] = 0;
+            long pid, on;
+            int end = 0;
+            if (sscanf(buf, "%10ld %10ld%n", &pid, &on, &end) == 2 && pid == (long)getpid() &&
+                end + 1 == st.st_size && buf[end] == '\n' && (!on || wired))
+                oplus_schedule(test, on, now, boot);
+        }
+        close(fd);
+    }
+    unlink(claimed);
+}
+
 static int acquire_pid_lock(const char *pid_path) {
     int fd = open(pid_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return -1;
@@ -197,6 +220,14 @@ int main(int argc, char **argv) {
     snprintf(session_claimed, sizeof(session_claimed), "%s/runtime/session.processing", moddir);
     unlink(session_path);
     unlink(session_claimed);
+    char op_path[CP_MAX_PATH], op_claimed[CP_MAX_PATH];
+    if (hal.op_scope == OP_PJX_15_6118) {
+        snprintf(op_path, sizeof(op_path), "%s/runtime/pjx110.compare", moddir);
+        snprintf(op_claimed, sizeof(op_claimed), "%s/runtime/pjx110.processing", moddir);
+        unlink(op_path);
+        unlink(op_claimed);
+    }
+    if (!run_once) op_control_start(&hal);
     cp_session_override_t session = CP_SESSION_OVERRIDE_EMPTY;
     double session_unplug_since_s = -1.0;
 
@@ -265,6 +296,7 @@ int main(int argc, char **argv) {
             if (file_exists(reprobe_path)) unlink(reprobe_path);
             hal_restore_defaults(&hal, false);
             hal_probe(&hal, &cfg);
+            if (!run_once) op_control_start(&hal);
             auto_dry_run = !hal_has_writable_control(&hal);
             telemetry_log(&tel, "INFO", "HAL re-probed (backend=%s caps=0x%x auto_dry_run=%d)",
                           hal.backend_name, hal.caps, auto_dry_run ? 1 : 0);
@@ -291,7 +323,7 @@ int main(int argc, char **argv) {
          * Never skip a transition, an outstanding restore or a session timer. */
         if (!run_once && !source_rc && sens.src == CHG_SRC_NONE &&
             last_sens.valid && last_sens.src == CHG_SRC_NONE && !sample_failed &&
-            !engine_session_active(&session) && !hal.touched_hardware &&
+            !engine_session_active(&session) && !hal.touched_hardware && !hal.op_control.automatic &&
             !hal.applied_bypass && !hal.applied_stop && !reloaded && !want_reprobe &&
             request == CHARGE_NO_ACTION && now_s >= last_full_s &&
             now_s - last_full_s + cfg.unplug_poll_sec <= 45.5) {
@@ -300,6 +332,14 @@ int main(int argc, char **argv) {
             continue;
         }
         if (source_rc || hal_finish_sample(&hal, &sens) != 0 || !sens.valid) {
+            hal.op_meter = (op_meter_t){0};
+            hal.op_watch = (op_watch_t){0};
+            if (hal.op_scope == OP_PJX_15_6118) {
+                if (!run_once) op_control_poll(&hal,&cfg,NULL);
+                auto_dry_run=true;
+                unlink(op_path);
+                oplus_observe(&hal.op_test, time(NULL), now_s, NULL, NULL, 0, 0, 0);
+            }
             take_session_request(session_path, session_claimed, false, &session);
             /* Invalid samples interrupt evidence of a continuous disconnect. */
             session_unplug_since_s = -1.0;
@@ -319,10 +359,32 @@ int main(int argc, char **argv) {
             telemetry_write_status(&tel, true, auto_dry_run, &cfg, &cfg, &hal, &last_sens, &unavailable, SCREEN_UNKNOWN, "");
             if (run_once) break;
             int retry_s = sens.src == CHG_SRC_NONE && !hal.touched_hardware ? cfg.unplug_poll_sec : cfg.poll_sec;
+            if ((hal.op_control.automatic || hal.op_control.held) && retry_s>5) retry_s=5;
             sleep_interruptible(engine_session_active(&session) ? 1 : retry_s);
             continue;
         }
 
+        if (hal.op_scope == OP_PJX_15_6118) {
+            bool charging = sens.src == CHG_SRC_WIRED && !strcmp(sens.status, "Charging");
+            oplus_watch(&hal.op_watch, sens.src == CHG_SRC_WIRED ? &sens.op : NULL,
+                        now_s, sens.soc, sens.temp_deci_c);
+            oplus_update_meter(&hal.op_meter, &sens.op, now_s, charging, sens.soc, sens.raw_current);
+            const unsigned old_armed=hal.op_control.armed;
+            if (!run_once) op_control_poll(&hal,&cfg,&sens);
+            if (!old_armed || !hal.op_control.armed || ((old_armed^hal.op_control.armed)&OP_STOP)) {
+                request=CHARGE_NO_ACTION;
+                engine.manual_stop=false;
+                engine.override_lower=engine.override_upper=false;
+            }
+            auto_dry_run = !hal_has_writable_control(&hal);
+            effective_dry_run = cfg.dry_run || auto_dry_run;
+            prev_effective_dry_run = effective_dry_run;
+            long now = time(NULL);
+            bool ready = !hal.op_control.automatic && !hal.op_control.armed && !hal.op_control.held && sens.src == CHG_SRC_WIRED && sens.op.usb_online == 1 && sens.op.raw_valid && cfg.poll_sec <= 5;
+            take_oplus_request(op_path, op_claimed, &hal.op_test, now, now_s, ready);
+            oplus_observe(&hal.op_test, now, now_s, sens.src == CHG_SRC_WIRED ? &sens.op : NULL,
+                          sens.status, (int)sens.raw_current, sens.temp_deci_c, sens.soc);
+        }
         bool recovered = sample_failed;
         sample_failed = false;
         bool plugged = sens.src == CHG_SRC_WIRED || sens.src == CHG_SRC_WIRELESS;
@@ -335,8 +397,20 @@ int main(int argc, char **argv) {
             session_unplug_since_s = now_s;
         uint32_t session_caps = sens.src == CHG_SRC_WIRELESS ? HAL_CAP_WIRELESS_CURR :
                                 HAL_CAP_WIRED_CURR | HAL_CAP_TRUE_BYPASS;
+        if (hal.op_control.automatic && (hal.op_control.armed & (OP_SLOW|OP_PLC)))
+            session_caps |= HAL_CAP_OPLUS_NATIVE;
+        cp_session_override_t next_session=session;
+        unsigned native=hal.op_control.armed;
+        if (hal.op_scope==OP_PJX_15_6118) {
+            if (!(native&OP_SLOW)) session.amp_ma=session.wall_deci=session.mode=-1;
+            if (!(native&OP_PLC)) session.bypass=-1;
+        }
         if (take_session_request(session_path, session_claimed,
-                                 !effective_dry_run && plugged && (hal.caps & session_caps), &session)) {
+                                 !effective_dry_run && plugged && (hal.caps & session_caps), &next_session) &&
+            (hal.op_scope!=OP_PJX_15_6118 ||
+             (((native&OP_SLOW) || (next_session.amp_ma<0 && next_session.wall_deci<0 && next_session.mode<0)) &&
+              ((native&OP_PLC) || next_session.bypass<0)))) {
+            session=next_session;
             telemetry_log(&tel, "INFO", "temporary session override %s",
                           engine_session_active(&session) ? "updated" : "cleared");
         }
@@ -409,15 +483,42 @@ int main(int argc, char **argv) {
         in.session = &session;
         in.global_cfg = &cfg;
         in.hal_caps = hal.caps;
+        in.oplus_current = hal.op_control.automatic && (hal.op_control.armed & OP_SLOW);
+        in.oplus_plc = (hal.op_control.armed & OP_PLC) != 0;
         in.hal_wired_max_ma = hal.wired_hw_max_ma;
         in.hal_wireless_max_ma = hal.wireless_hw_max_ma;
 
-        engine_decision_t dec = engine_step(&engine, effective, &in);
+        /* Native upper-limit control already owns SOC hysteresis. Never layer
+         * an MMI stop on top, or lift it via a generic manual override. */
+        cp_config_t native_cfg;
+        const cp_config_t *decision_cfg = effective;
+        if (hal.op_control.armed) {
+            native_cfg=*effective;
+            if ((hal.op_control.armed&OP_SOC) || !(hal.op_control.armed&OP_STOP)) native_cfg.soc_limit_enable=0;
+            /* Power steps are not a direct CC path. Never skip thermal limits. */
+            native_cfg.cc_bypass_thermal_wall=0;
+            if (!(hal.op_control.armed&OP_PLC)) {
+                native_cfg.bypass_manual=0;
+                if (native_cfg.game_policy==GAME_POLICY_BYPASS && !in.oplus_current) native_cfg.bypass_auto_game=0;
+                if (in.oplus_current) native_cfg.game_policy=GAME_POLICY_CURRENT;
+            }
+            decision_cfg=&native_cfg;
+        }
+        engine_decision_t dec = engine_step(&engine, decision_cfg, &in);
         snprintf(dec.profile_pkg, sizeof(dec.profile_pkg), "%s", profile.pkg);
         snprintf(dec.profile_category, sizeof(dec.profile_category), "%s", profile.category);
         dec.profile_retained = profile.retained;
+        if (hal.op_control.armed && (g_stop || profile_read_failed || in.now_s-now_s>5 ||
+            file_exists(disable_path) || file_exists(remove_path))) {
+            op_control_release(&hal);
+            auto_dry_run=effective_dry_run=true;
+        }
         hal_apply_decision(&hal, effective, &sens, &dec, now_s, effective_dry_run);
-        if (!effective_dry_run && dec.want_charge_stop != hal.applied_stop) {
+        if (hal.op_scope == OP_PJX_15_6118) {
+            auto_dry_run = !hal_has_writable_control(&hal);
+            if (auto_dry_run || !(hal.op_control.armed&OP_STOP)) dec.next_charge_action=CHARGE_NO_ACTION;
+            if (!auto_dry_run && !in.oplus_current) dec.target_ma=0;
+        } else if (!effective_dry_run && dec.want_charge_stop != hal.applied_stop) {
             snprintf(dec.reason, sizeof(dec.reason), "%s_%s_retry", arb_state_name(dec.state),
                      dec.want_charge_stop ? "stop_failed" : "resume_failed");
             dec.state = dec.want_charge_stop ? ARB_STOP_RETRY : ARB_RESUME_RETRY;
@@ -440,6 +541,7 @@ int main(int argc, char **argv) {
 
         if (run_once) break;
         int wait_s = (sens.src == CHG_SRC_NONE) ? cfg.unplug_poll_sec : cfg.poll_sec;
+        if ((hal.op_control.automatic || hal.op_control.held) && wait_s>5) wait_s=5;
         /* Recovery needs at least eight samples in the last minute, even
          * when a long poll interval was configured. */
         if (engine.thermally_throttled && wait_s > 6) wait_s = 6;
@@ -452,9 +554,12 @@ int main(int argc, char **argv) {
     /* Always restore OEM defaults on clean shutdown if hardware was ever modified */
     hal_restore_defaults(&hal, false);
     engine_report_session(&last_dec, NULL);
-    snprintf(last_dec.reason, sizeof(last_dec.reason), "daemon_stopped_restored");
+    const bool pending_restore = hal.op_control.held != 0;
+    auto_dry_run = !hal_has_writable_control(&hal);
+    snprintf(last_dec.reason, sizeof(last_dec.reason), "%s", pending_restore ? "oplus_restore_pending" : "daemon_stopped_restored");
     telemetry_write_status(&tel, false, auto_dry_run, &cfg, &cfg, &hal, &last_sens, &last_dec, SCREEN_UNKNOWN, "");
-    telemetry_log(&tel, "INFO", "ChargePilot-tide stopped and OEM defaults restored");
+    telemetry_log(&tel, pending_restore ? "WARN" : "INFO", "%s", pending_restore ?
+                  "stopped; Oplus restore pending" : "ChargePilot-tide stopped; release completed");
 
     app_policy_destroy(policy);
     close(lock_fd);

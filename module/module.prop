@@ -1,7 +1,7 @@
 id=charge_pilot
 name=ChargePilot-tide
-version=v1.2.1
-versionCode=126
+version=v1.3.0
+versionCode=134
 author=玖清雨「软件cccodroid+gpt-6.3-astra」
-description=Android Root 充电管理模块：分应用温控、SOC 电量保护、有线与无线限流，以及设备适配中心。
+description=预测温控、应用策略、夜间慢充与电量保护。小米 MCA / 一加 PJX110（一加原生控制为实验功能，默认关闭，实机效果待验证）。
 updateJson=https://raw.githubusercontent.com/luoyu0914/ChargePilot-tide/main/update.json

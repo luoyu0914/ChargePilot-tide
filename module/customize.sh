@@ -41,7 +41,9 @@ set_perm "$MODPATH/uninstall.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755
 
 DEV=$(getprop ro.product.device 2>/dev/null)
-if [ -n "$DEV" ] && [ -f "$MODPATH/profiles/${DEV}.conf" ]; then
+if [ "$DEV" = OP5D06L1 ] && [ "$(getprop ro.product.model)" = PJX110 ]; then
+  ui_print "- PJX110: monitor by default. Enable OEM policies once in Overview after connecting a cable. Recheck after upgrades."
+elif [ -n "$DEV" ] && [ -f "$MODPATH/profiles/${DEV}.conf" ]; then
   ui_print "- Found ${DEV}.conf; model and interfaces will be checked at runtime"
 else
   ui_print "- No exact profile for '${DEV:-unknown}'; auto-probe alone is read-only; check Diagnostics"

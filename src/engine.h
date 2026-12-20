@@ -33,6 +33,8 @@ typedef struct {
     /* Set by profile resolver; zero-initialized callers retain legacy matching. */
     bool app_resolved;
     bool app_game_trigger;
+    bool oplus_current; /* policy mA mapped to SVOOC steps, not a linear FCC node */
+    bool oplus_plc; /* explicit native request path; not true or pseudo bypass */
     bool app_is_game; /* a non-game app may also explicitly prefer bypass */
     bool block_game_grace;
     bool bypass_applied; /* previous HAL result, not just a request */

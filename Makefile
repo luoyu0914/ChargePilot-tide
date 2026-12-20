@@ -1,9 +1,9 @@
-VERSION ?= 1.2.1
+VERSION ?= 1.3.0
 ZIP_OUT := ChargePilot-tide_v$(VERSION).zip
 
-CORE_SRCS := src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/scene.c src/telemetry.c src/app_policy.c src/app_activity.c
+CORE_SRCS := src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/oplus.c src/op_control.c src/op_enum.c src/scene.c src/telemetry.c src/app_policy.c src/app_activity.c
 ALL_SRCS := $(CORE_SRCS) src/main.c
-HEADERS := src/node_io.h src/common.h src/exec_util.h src/config.h src/predictor.h src/engine.h src/hal.h src/scene.h src/telemetry.h src/app_policy.h src/app_activity.h
+HEADERS := src/node_io.h src/common.h src/exec_util.h src/config.h src/predictor.h src/engine.h src/hal.h src/oplus.h src/op_control.h src/scene.h src/telemetry.h src/app_policy.h src/app_activity.h
 
 WARN_FLAGS := -Wall -Wextra -Werror
 FIXTURE_CSV := tests/fixtures/warsaw_oem_replay.csv
@@ -60,7 +60,7 @@ module/bin/charged module/bin/app-sync-parser:
 
 lint:
 	@for f in module/customize.sh module/service.sh module/uninstall.sh module/action.sh \
-	  module/META-INF/com/google/android/update-binary module/charge-control.sh module/app-sync.sh module/app-catalog.sh module/device-catalog.sh tests/test_device_catalog.sh tests/test_app_sync.sh probe_device.sh tests/mock_loop_test.sh; do \
+	  module/META-INF/com/google/android/update-binary module/charge-control.sh module/app-sync.sh module/app-catalog.sh module/device-catalog.sh tests/test_device_catalog.sh tests/test_app_sync.sh tools/TidePLC.sh probe_device.sh tests/mock_loop_test.sh; do \
 	  sh -n "$$f" || exit 1; \
 	done
 	@echo "PASS: all shell scripts passed sh -n"
@@ -68,11 +68,17 @@ lint:
 test: lint
 	@mkdir -p "$(BUILD_EXEC_DIR)"
 	$(HOST_CC) $(HOST_CFLAGS) src/predictor.c tests/test_predictor.c -lm -o "$(BUILD_EXEC_DIR)/test_predictor"
-	$(HOST_CC) $(HOST_CFLAGS) src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/scene.c tests/test_engine.c -lm -o "$(BUILD_EXEC_DIR)/test_engine"
+	$(HOST_CC) $(HOST_CFLAGS) src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/oplus.c src/op_control.c src/op_enum.c src/scene.c tests/test_engine.c -lm -o "$(BUILD_EXEC_DIR)/test_engine"
 	$(HOST_CC) $(HOST_CFLAGS) $(ALL_SRCS) -lm -o "$(BUILD_EXEC_DIR)/charged_host"
 	"$(BUILD_EXEC_DIR)/test_predictor" "$(FIXTURE_CSV)"
 	TMPDIR="$(BUILD_EXEC_DIR)" "$(BUILD_EXEC_DIR)/test_engine"
 	TMPDIR="$(BUILD_EXEC_DIR)" sh tests/mock_loop_test.sh "$(BUILD_EXEC_DIR)/charged_host"
+	python3 tests/test_oplus.py "$(BUILD_EXEC_DIR)/charged_host"
+	$(HOST_CC) $(HOST_CFLAGS) -DOP_TEST_DRIVER src/op_control.c src/op_enum.c src/config.c src/engine.c src/predictor.c tests/test_op_control.c -lm -o "$(BUILD_EXEC_DIR)/test_op_control"
+	python3 tests/test_op_control.py "$(BUILD_EXEC_DIR)/charged_host" "$(BUILD_EXEC_DIR)/test_op_control"
+	python3 tests/test_pjx_plc.py
+	$(HOST_CC) $(HOST_CFLAGS) src/exec_util.c src/oplus.c tests/test_oplus_meter.c -o "$(BUILD_EXEC_DIR)/test_oplus_meter"
+	"$(BUILD_EXEC_DIR)/test_oplus_meter"
 	node tests/test_webui.mjs
 	node tests/test_app_ui.mjs
 	TMPDIR="$(abspath $(BUILD_EXEC_DIR))" sh tests/test_device_catalog.sh

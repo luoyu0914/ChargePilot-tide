@@ -51,6 +51,27 @@ vendor_case HONOR huawei/enable_charger
 vendor_case Other ''
 echo 'PASS: six independent vendor candidate sets and generic-only fallback'
 
+chmod 644 "$ps/battery/current_now"
+printf '%s\n' -2000000 > "$ps/battery/current_now"
+chmod 444 "$ps/battery/current_now"
+printf '500000\n' > "$ps/battery/input_current_limit"
+printf '1200000\n' > "$ps/usb/current_now"
+printf '500\n' > "$ps/wireless/current_max"
+for name in Xiaomi POCO; do vendor_case "$name" mca/smart_bypass; done
+for name in OPPO realme Oplus; do vendor_case "$name" oplus/mmi_charging_enable; done
+vendor_case vivo vivo/direct_charging_status
+vendor_case Huawei huawei/enable_charger
+echo 'PASS: vendor aliases keep separate candidate sets in mixed mock trees'
+for name in nubia REDMAGIC ZTE; do
+  vendor_case "$name" ''
+  grep -Fxq "$(printf 'battery/current_now\tro\t-2000000')" "$d/out"
+  grep -Fxq "$(printf 'battery/input_current_limit\twbit\t500000')" "$d/out"
+  grep -Fxq "$(printf 'usb/current_now\twbit\t1200000')" "$d/out"
+  grep -Fxq "$(printf 'wireless/current_max\twbit\t500')" "$d/out"
+  grep -Fxq "$(printf 'battery/charge_control_limit\twbit\t3')" "$d/out"
+done
+echo 'PASS: NX729J-like generic snapshots preserve distinct signed battery, input, cap and level values'
+
 printf 'OnePlus\n' > "$d/mock_brand"
 printf '3\n' > "$d/sys/class/oplus_chg/battery/cool_down"
 printf '1234\n' > "$d/sys/class/oplus_chg/battery/serial_number"

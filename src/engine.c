@@ -184,7 +184,8 @@ static int update_thermal_stepper(cp_engine_t *eng, const cp_config_t *cfg, cons
     return eng->thermal_ma - before;
 }
 
-engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const engine_input_t *in) {
+static engine_decision_t decide(cp_engine_t *eng, const cp_config_t *cfg, const engine_input_t *in,
+                                bool night_active) {
     engine_decision_t out;
     memset(&out, 0, sizeof(out));
     out.state = ARB_UNPLUGGED;
@@ -376,8 +377,6 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
     bool grace_eligible = wired && cfg->game_bypass_grace && !cfg->dry_run &&
                           in->screen == SCREEN_INTERACTIVE && !session_bypass_set &&
                           ((in->hal_caps & (HAL_CAP_TRUE_BYPASS | HAL_CAP_PSEUDO_BYPASS)) || in->oplus_plc);
-    bool night_active = cfg->night_enable &&
-                        engine_is_night_time(in->local_min_of_day, cfg->night_start_min, cfg->night_end_min);
     if (bypass_req && !eng->bypass_guard_active) {
         out.state = ARB_BYPASS_ACTIVE;
         out.want_bypass = true;
@@ -484,11 +483,6 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
         base_state = ARB_BYPASS_DEFERRED_LOW_SOC;
         snprintf(base_reason, sizeof(base_reason), "bypass_deferred_soc_%d", in->soc);
     }
-    if (session) {
-        /* Some backends report a maximum below the configured safe floor. */
-        int hal_max_ma = wired ? in->hal_wired_max_ma : in->hal_wireless_max_ma;
-        if (hal_max_ma > 0 && base_ma > hal_max_ma) base_ma = hal_max_ma;
-    }
     if (holding && !eng->bypass_guard_active) {
         eng->game_grace = previous;
         out.game_grace_sec = clamp_int((int)ceil(previous.deadline_s - in->now_s), 1, cfg->game_bypass_grace_sec);
@@ -511,5 +505,29 @@ engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const en
     out.want_bypass = false;
     out.want_charge_stop = false;
     snprintf(out.reason, sizeof(out.reason), "%s", base_reason);
+    return out;
+}
+
+engine_decision_t engine_step(cp_engine_t *eng, const cp_config_t *cfg, const engine_input_t *in) {
+    bool night = cfg && in && cfg->night_enable &&
+                 engine_is_night_time(in->local_min_of_day, cfg->night_start_min, cfg->night_end_min);
+    engine_decision_t out = decide(eng, cfg, in, night);
+    if (out.target_ma <= 0) return out;
+
+    /* A stop or bypass can still issue a current request. The thermal stepper's
+     * floor must never raise that request above a stricter external ceiling. */
+    bool wired = in->src == CHG_SRC_WIRED;
+    int hw = wired ? in->hal_wired_max_ma : in->hal_wireless_max_ma;
+    const cp_config_t *limits = out.session_amp_ma > 0 && in->global_cfg ? in->global_cfg : cfg;
+    int cap = wired ? limits->max_ma_wired : limits->max_ma_wireless;
+    if (hw > 0 && hw < cap) cap = hw;
+    if (night && cfg->night_max_ma < cap) cap = cfg->night_max_ma;
+    if (out.session_amp_ma > 0 && out.session_amp_ma < cap) cap = out.session_amp_ma;
+    if (cap > 0 && out.target_ma > cap) {
+        out.target_ma = cap;
+        if (out.state == ARB_THERMAL || out.state == ARB_CC || out.state == ARB_CC_THERMAL_CLAMP)
+            snprintf(out.reason, sizeof(out.reason), "current_ceiling_%dmA", cap);
+        if (eng->game_grace.target_ma > cap) eng->game_grace.target_ma = cap;
+    }
     return out;
 }

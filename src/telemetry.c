@@ -102,6 +102,12 @@ void telemetry_log(cp_telemetry_t *tel, const char *level, const char *fmt, ...)
     fclose(fp);
 }
 
+static const char *switch_check(const char *command, bool pending, bool binder) {
+    if (pending) return "unconfirmed";
+    if (!command || !strstr(command, "_ok")) return "none";
+    return binder ? "unavailable" : "match";
+}
+
 int telemetry_write_status(cp_telemetry_t *tel,
                            bool running,
                            bool auto_dry_run,
@@ -147,10 +153,12 @@ int telemetry_write_status(cp_telemetry_t *tel,
     bool plugged = valid && sens->src != CHG_SRC_NONE;
     bool wired = sens->src == CHG_SRC_WIRED;
     const char *bp = hal->bypass_result ? hal->bypass_result : "none";
-    const char *limit = !plugged ? "idle" : effective_dry_run ? "observe" :
+    const char *limit = hal->limit_unconfirmed ? "unconfirmed" : !plugged ? "idle" : effective_dry_run ? "observe" :
         !(wired ? hal->wired_node[0] : hal->wireless_node[0]) ? "unsupported" :
         hal->limit_write_failed ? "failed" :
-        wired && !dec->want_bypass && hal->applied_bypass && hal->applied_wired_ma != dec->target_ma ? "deferred" : "ok";
+        hal->limit_command && !strcmp(hal->limit_command, "retained") ? "retained" :
+        wired && !dec->want_bypass && hal->applied_bypass && hal->applied_wired_ma != dec->target_ma ? "deferred" :
+        !hal->limit_command ? "idle" : "ok";
     const op_control_t *op=&hal->op_control;
     if (wired && op->automatic && !effective_dry_run) {
         limit=(op->blocked&OP_SLOW) ? "failed" : !(op->armed&OP_SLOW) ? "unsupported" :
@@ -199,6 +207,41 @@ int telemetry_write_status(cp_telemetry_t *tel,
             plugged && wired && screen == SCREEN_INTERACTIVE ? cfg->max_ma_screen_on : 0,
             plugged ? dec->thermal_ceiling_ma : 0, plugged ? dec->thermal_limit_ma : 0,
             plugged ? dec->thermal_step_ma : 0, cfg->pred_horizon_s, bp, limit);
+    /* Count daemon samples, not WebUI refreshes. This is not a control input. */
+    if (hal->op_scope == OP_NONE) {
+        long rb = wired ? sens->wired_readback : sens->wireless_readback;
+        long scale = (wired ? hal->wired_unit_ua : hal->wireless_unit_ua) ? 1000 : 1;
+        int target = dec->target_ma;
+        bool comparable = plugged && sens->current_valid && !strcmp(limit, "ok") && hal->limit_confirmed &&
+                    !dec->want_charge_stop && !hal->applied_stop && !dec->want_bypass && !hal->applied_bypass &&
+                    target > 0 && rb == target * scale;
+        bool high = comparable && sens->charge_ma > target + 300 &&
+                    (long long)sens->charge_ma * 4 > (long long)target * 5;
+        if (!high || tel->mismatch_target != target || tel->mismatch_source != sens->src ||
+            strcmp(tel->mismatch_protocol, sens->protocol)) tel->mismatch_samples = 0;
+        if (high && tel->mismatch_samples < 3) ++tel->mismatch_samples;
+        tel->mismatch_target = target;
+        tel->mismatch_source = sens->src;
+        snprintf(tel->mismatch_protocol, sizeof(tel->mismatch_protocol), "%s", sens->protocol);
+        const char *command = plugged && hal->limit_command ? hal->limit_command : "none";
+        const char *readback = !plugged ? "none" : hal->limit_confirmed ? "match" :
+            !strcmp(command, "sent") && hal->limit_unconfirmed ? "unconfirmed" : "none";
+        const char *effect = !comparable ? "unknown" : tel->mismatch_samples >= 3 ? "divergent" :
+            high ? "above" : "sample_only";
+        fprintf(fp, "  \"limit_writable\": %s, \"limit_command\": \"%s\", \"limit_check\": \"%s\", \"limit_effect\": \"%s\",\n",
+                plugged && hal_limit_writable(hal, sens->src) ? "true" : "false", command, readback, effect);
+        fprintf(fp, "  \"stop_result\": \"%s\", \"stop_check\": \"%s\", \"bypass_check\": \"%s\",\n",
+                hal->stop_result ? hal->stop_result : "none",
+                switch_check(hal->stop_result, hal->switch_pending & 1u, hal->use_micharge_stop),
+                switch_check(bp, hal->switch_pending & 2u, hal->use_micharge_bypass));
+        fprintf(fp, "  \"boot_unavailable\": %s,\n", hal->boot_unavailable ? "true" : "false");
+        fprintf(fp, "  \"stop_unconfirmed\": %s, \"bypass_unconfirmed\": %s,\n",
+                hal->switch_pending & 1u ? "true" : "false", hal->switch_pending & 2u ? "true" : "false");
+        fprintf(fp, "  \"limit_mismatch_samples\": %d,\n", tel->mismatch_samples);
+    }
+    if (hal->op_scope == OP_NONE)
+        fprintf(fp, "  \"restore_pending\": %s, \"restore_yielded\": %s,\n",
+                (hal->switch_pending || hal->lease_blocked || hal->restore_pending) ? "true" : "false", hal->restore_yielded ? "true" : "false");
     if (!valid && hal->op_scope == OP_PJX_15_6118 && (op->held || op->automatic)) {
         /* Revoke-only UI: never publish a stale measurement as a live sample. */
         fprintf(fp, "  \"oplus\": {\"native\":{\"held\":%u,\"automatic\":%s,\"ack\":%ld,\"result\":\"%s\"}},\n",

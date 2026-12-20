@@ -1,6 +1,7 @@
 #ifndef CP_HAL_H
 #define CP_HAL_H
 
+#include <sys/types.h>
 #include "common.h"
 #include "config.h"
 #include "engine.h"
@@ -25,6 +26,12 @@ typedef struct {
 } sensor_snapshot_t;
 
 typedef struct {
+    dev_t dev;
+    ino_t ino;
+    long raw;
+} limit_origin_t;
+
+typedef struct {
     char sysfs_root[CP_MAX_PATH];   /* "" on real device, or mock dir */
     char moddir[CP_MAX_PATH];
     char device[64];
@@ -44,15 +51,13 @@ typedef struct {
     char wired_node[CP_MAX_PATH];
     bool wired_unit_ua;
     int wired_hw_max_ma;
-    long orig_wired_raw;
-    bool has_orig_wired;
+    limit_origin_t wired_origin;
 
     /* Wireless current limit node */
     char wireless_node[CP_MAX_PATH];
     bool wireless_unit_ua;
     int wireless_hw_max_ma;
-    long orig_wireless_raw;
-    bool has_orig_wireless;
+    limit_origin_t wireless_origin;
 
     /* True bypass or charge-disable / suspend node */
     char bypass_node[CP_MAX_PATH];
@@ -72,13 +77,23 @@ typedef struct {
     /* Applied state tracking for idempotent writes & safe restore */
     /* Last actual bypass command, not a measurement of the battery power path. */
     const char *bypass_result;
+    const char *stop_result;
+    const char *limit_command; /* current decision only */
+    bool limit_confirmed;
+    bool limit_unconfirmed; /* store succeeded but ownership is uncertain */
     bool limit_write_failed;
+    limit_origin_t stop_identity, bypass_identity;
     bool applied_bypass;
     double last_bypass_assert_s;
     bool applied_stop;
     int applied_wired_ma;
     int applied_wireless_ma;
     bool touched_hardware;
+    unsigned switch_pending; /* unconfirmed stop (1) or bypass (2) */
+    bool boot_unavailable;
+    bool lease_blocked;
+    bool restore_pending;
+    bool restore_yielded;
 } cp_hal_t;
 
 void op_plc_enum(cp_hal_t *h);
@@ -88,6 +103,7 @@ void op_control_apply(cp_hal_t *h, const cp_config_t *cfg, const sensor_snapshot
 void op_control_release(cp_hal_t *h);
 void hal_init(cp_hal_t *hal, const char *moddir, const char *sysfs_root_override);
 int hal_probe(cp_hal_t *hal, const cp_config_t *cfg);
+bool hal_limit_writable(const cp_hal_t *hal, charge_src_t src);
 bool hal_has_writable_control(const cp_hal_t *hal);
 /* Source-only samples are never valid telemetry. Complete them before use. */
 int hal_read_source(cp_hal_t *hal, sensor_snapshot_t *out);
@@ -95,6 +111,8 @@ int hal_finish_sample(cp_hal_t *hal, sensor_snapshot_t *out);
 int hal_read_sensors(cp_hal_t *hal, sensor_snapshot_t *out);
 int hal_apply_decision(cp_hal_t *hal, const cp_config_t *cfg, const sensor_snapshot_t *sens,
                        const engine_decision_t *dec, double now_s, bool effective_dry_run);
+void hal_load_limits(cp_hal_t *hal);
+void hal_acknowledge_yield(cp_hal_t *hal);
 void hal_restore_defaults(cp_hal_t *hal, bool effective_dry_run);
 
 #endif /* CP_HAL_H */

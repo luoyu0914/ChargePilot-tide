@@ -12,6 +12,9 @@ typedef struct {
     char history_path[CP_MAX_PATH];
     char log_path[CP_MAX_PATH];
     int history_rows;
+    int mismatch_samples, mismatch_target;
+    charge_src_t mismatch_source;
+    char mismatch_protocol[32];
     char policy_key[512];
     char last_profile[CP_MAX_PKG_LEN];
 } cp_telemetry_t;

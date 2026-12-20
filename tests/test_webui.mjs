@@ -501,6 +501,83 @@ assert.match(gridText('diag-thermal'), /90 秒预测：36.1 °C.*温控判定温
 assert.match(gridText('diag-bypass'), /模拟旁路.*开启失败/);
 assert.match(byId.get('diag-limit-note').textContent, /高于/);
 assert.equal(byId.get('hdr-state-pill').textContent, '旁路命令失败');
+const mismatch = {...fixture, running:true, ts:Math.floor(Date.now()/1000), state:'night_cap',
+  effective_dry_run:false, limit_result:'ok', current_valid:true, target_ma:500, wired_readback:500000, current_ma:2000, limit_mismatch_samples:3};
+for (const [extra, visible] of [[{},true], [{current_valid:false},false], [{effective_dry_run:true},false], [{limit_mismatch_samples:2},false], [{limit_mismatch_samples:undefined},false]]) {
+  mockFs[runtime + 'status.json'] = JSON.stringify({...mismatch,...extra});
+  await sandbox.__CP_UI__.pollTelemetry();
+  assert.equal(byId.get('diag-limit-note').textContent.includes('不代表限流生效'),visible);
+}
+const layers = {...mismatch, limit_writable:true, limit_command:'unchanged', limit_check:'match', limit_effect:'divergent',
+  stop_result:'enable_ok', stop_check:'unavailable', bypass_check:'unconfirmed'};
+for (const extra of [{}, {running:false}, {sample_valid:false}, {ts:1}]) {
+  for (const id of ["diag-values", "diag-bypass"]) byId.get(id).children.length = 0;
+  mockFs[runtime + 'status.json'] = JSON.stringify({...layers,...extra});
+  await sandbox.__CP_UI__.pollTelemetry();
+  if (Object.keys(extra).length) {
+    assert.doesNotMatch(gridText('diag-values'), /检测为可写|连续偏高/);
+    assert.doesNotMatch(gridText('diag-bypass'), /开启命令成功/);
+  } else {
+    assert.match(gridText('diag-values'), /检测为可写.*未重写.*节点核对：一致.*连续偏高.*未验证/);
+    assert.match(gridText('diag-bypass'), /旁路回读核对：未确认.*开启命令成功.*接口无可靠回读/);
+  }
+}
+const nxSample = {...layers,device:'NX729J',model:'NX729J',raw_current:-2000000,
+  want_bypass:false,applied_bypass:false,sample_valid:true,hal:{...layers.hal,backend:'override',
+  wired_node:'/sys/class/power_supply/battery/input_current_limit',wired_unit:'uA'}};
+async function checkLimitView(data) {
+  byId.get('diag-values').children.length=0;
+  mockFs[runtime+'status.json']=JSON.stringify(data);
+  await sandbox.__CP_UI__.pollTelemetry();
+  return [gridText('diag-values'),byId.get('diag-limit-note').textContent];
+}
+const configBeforeDiagnosis = mockFs[confPath];
+for (const [patch, expected, warn] of [
+  [{},/电池电流连续偏高/,true], [{ts:1},/历史读数/,true], [{sample_valid:false},/采样中断/,true],
+  [{stop_unconfirmed:true,effective_dry_run:true},/停充或旁路/,true],
+  [{restore_pending:true,effective_dry_run:true},/原设置/,true],
+  [{limit_result:'unconfirmed',restore_yielded:true},/限流写入后未确认/,true],
+  [{effective_dry_run:true},/仅观察/,false], [{limit_result:'failed'},/限流未完成/,true],
+  [{limit_check:undefined,limit_mismatch_samples:undefined},/缺少可核对/,false],
+  [{limit_effect:'sample_only'},/尚不能确认实际/,false], [{limit_result:'retained'},/更低/,false],
+  [{oplus:{native:{armed:1}},limit_result:'failed'},/原厂档位请求失败/,true],
+  [{source:'none'},/未接电源/,false]
+]) {
+  await checkLimitView({...nxSample,...patch});
+  assert.match(byId.get('diag-verdict').textContent,expected);
+  assert.equal(byId.get('diag-verdict').classList.contains('warn'),warn);
+}
+await checkLimitView(null);
+assert.match(byId.get('diag-verdict').textContent,/未收到/);
+assert.equal(mockFs[confPath],configBeforeDiagnosis);
+console.log('PASS: charging verdict prioritizes safety, handles legacy and missing status without changing configuration');
+const [nxGrid,nxNote]=await checkLimitView(nxSample);
+assert.match(nxGrid,/输入侧上限候选.*500000 · 按 uA 解读.*-2000000.*节点回读：500 mA/);
+assert.match(nxNote,/有线回读 500 mA，电池侧 2000 mA.*不能直接比较.*NX729J.*不要按两者比值修改倍率/);
+for (const extra of [{device:'NX729JPro',model:'Other'}, {ts:1}, {current_valid:false}, {limit_mismatch_samples:2}, {effective_dry_run:true}]) {
+  assert.doesNotMatch((await checkLimitView({...nxSample,...extra}))[1],/NX729J/);
+}
+const [wirelessGrid,wirelessNote]=await checkLimitView({...nxSample,source:'wireless',wireless_readback:500,
+  hal:{...nxSample.hal,wireless_node:'/sys/class/power_supply/wireless/constant_charge_current_max',wireless_unit:'mA'}});
+assert.match(wirelessGrid,/恒流设置候选.*500 · 按 mA 解读/);
+assert.match(wirelessNote,/无线回读 500 mA/);
+for (const [attr,unit] of [['charge_control_limit','mA'],['charge_control_limit_max','uA'],['current_max','?']]) {
+  const [grid,note]=await checkLimitView({...nxSample,wired_readback:3,hal:{...nxSample.hal,
+    wired_node:'/sys/class/power_supply/battery/'+attr,wired_unit:unit}});
+  assert.match(grid,/节点回读：原值 3 · 不换算/);
+  assert.doesNotMatch(grid,/回读：3 mA|连续偏高/);
+  assert.doesNotMatch(note,/NX729J/);
+}
+console.log('PASS: NX729J synthetic mismatch, channel-specific units, unknown scale and discrete levels');
+mockFs[runtime + 'status.json'] = JSON.stringify({...layers,effective_dry_run:true,limit_result:'unconfirmed',
+  limit_command:'sent',limit_check:'unconfirmed',limit_effect:'unknown'});
+await sandbox.__CP_UI__.pollTelemetry();
+assert.match(gridText('diag-values'), /写入返回成功.*节点核对：未确认.*证据不足/);
+assert.match(byId.get('dry-run-banner-text').textContent, /限流写入后回读未确认/);
+console.log('PASS: interface, command, readback and physical evidence are separate and live only');
+mockFs[runtime + 'status.json'] = JSON.stringify(fixture);
+await sandbox.__CP_UI__.pollTelemetry();
+console.log('PASS: matching node with higher battery sample is diagnostic only');
 mockFs[runtime + 'daemon.log'] += '2026-12-12T06:19:20Z [INFO] state=bypass_active target=1200mA temp=40.6C pred=41.00C soc=70% src=wired dry=0 reason=game_bypass:com.private.app\n' +
   '2026-12-12T06:19:25Z [POLICY] state=thermal src=wired mode=thermal dry=0 target=10000 wall=435 signal=tighten_forecast category=game temp=42.5 pred=45.15 horizon=90 control=43.83 slope=2.2 step=-1500 reason=thermal_tighten_forecast_10000mA\n';
 tabBtns[3].dispatch("click");
@@ -629,6 +706,22 @@ async function statusForCompat(s) {
   mockFs[runtime+'status.json']=JSON.stringify(s);
   await sandbox.__CP_UI__.pollTelemetry();
 }
+for (const [flags,label] of [[{stop_unconfirmed:true},'停充'], [{bypass_unconfirmed:true},'旁路'],
+    [{stop_unconfirmed:true,bypass_unconfirmed:true},'停充和旁路']]) {
+  await statusForCompat({...fresh,restore_pending:true,...flags});
+  assert.ok(byId.get('dry-run-banner-text').textContent.startsWith(label+'状态未确认'));
+  assert.equal(byId.get('btn-manual-charge').disabled,true);
+}
+console.log('PASS: interrupted switch warnings distinguish stop, bypass and both');
+await statusForCompat({...fresh,boot_unavailable:true,restore_pending:true});
+assert.match(byId.get('dry-run-banner-text').textContent,/启动标识.*尚未确认恢复.*重新探测/);
+assert.equal(byId.get('btn-manual-charge').disabled,true);
+await statusForCompat({...fresh,restore_pending:true});
+assert.match(byId.get('dry-run-banner-text').textContent,/暂停策略/);
+await statusForCompat({...fresh,restore_pending:true,running:false});
+assert.match(byId.get('dry-run-banner-text').textContent,/守护已停止/);
+await statusForCompat({...fresh,restore_yielded:true});
+assert.match(byId.get('dry-run-banner-text').textContent,/未覆盖当前值/);
 await statusForCompat(fresh);
 assert.match(byId.get('dry-run-banner-text').textContent,/强制仅观察/);
 assert.equal(byId.get('btn-manual-charge').disabled,true);
@@ -673,10 +766,33 @@ assert.equal(report.kernel,'6.6.118');assert.deepEqual(report.nodes,{});
 assert.doesNotMatch(mockFs[file],/private|fg_pkg|profile_pkg|history|serial|\bpid\b|timestamp|android_id|config|log_tail/);
 assert.match(key('saved').textContent,/未上传/);
 assert.deepEqual(report.samples,{});
+const flagged = {...fresh, restore_pending:true, stop_unconfirmed:true, bypass_unconfirmed:false,
+  switch_record:'/private/not-for-export', raw_current:12345678};
+await statusForCompat(flagged);
+const previewReport = async () => { key('preview').dispatch('click'); await tick(); return JSON.parse(key('json').textContent); };
+assert.equal((await previewReport()).schema,'tide.compat/3');
+assert.equal(key('alerts').checked,false);
+key('alerts').checked=true;key('alerts').dispatch('change');
+assert.equal(key('export').disabled,true);
+const opted=await previewReport();
+assert.match(key('report-privacy').textContent,/不含场景样本，附带所选异常类别/);
+assert.equal(opted.schema,'tide.compat/4');
+assert.deepEqual(opted.alerts,['restore_pending','stop_unconfirmed']);
+assert.doesNotMatch(JSON.stringify(opted),/switch_record|private|12345678|raw_current/);
+await statusForCompat({...flagged,bypass_unconfirmed:true});
+assert.equal(key('alerts').checked,false);assert.equal(key('json').textContent,'');
+await statusForCompat(flagged);
+key('alerts').checked=true;key('alerts').dispatch('change');await previewReport();
+key('export').dispatch('click');await tick();
+assert.ok(Object.entries(mockFs).some(([k,v])=>k.startsWith('/sdcard/Download/charge_pilot_compat_') && v===JSON.stringify(opted)));
+assert.equal(key('alerts').checked,false);
+await statusForCompat(fresh);assert.equal(key('alerts').disabled,true);
+console.log('PASS: optional alert export requires preview, resets on change and excludes private data');
 const beforeSampling = executedCmds.filter(c=>c.includes('lookup ')).length;
 for (const scene of ['none','wired','wireless']) {
+  await statusForCompat({...fresh,source:scene});
   key('scene').value=scene;
-  sample=()=>({errno:0,stdout:`mca/wired_chg_curr\twbit\t5000000\nbattery/current_now\tro\t-55000\nusb/online\tro\t${scene==='wired'?1:0}\n.\n`});
+  sample=()=>({errno:0,stdout:`mca/wired_chg_curr\twbit\t5000000\nbattery/current_now\tro\t-55000\nusb/current_now\tro\t2300000\nbattery/input_current_limit\twbit\t500000\nbattery/charge_control_limit\tro\t3\nwireless/online\tro\t${scene==='wireless'?1:0}\nusb/online\tro\t${scene==='wired'?1:0}\n.\n`});
   key('sample').dispatch('click');await tick();
 }
 key('preview').dispatch('click');await tick();
@@ -685,11 +801,58 @@ assert.deepEqual(Object.keys(preview.samples),['none','wired','wireless']);
 assert.deepEqual(preview.samples.wired['usb/online'],['ro','1']);
 assert.equal(preview.samples.none['battery/current_now'][1],'-55000');
 assert.equal(preview.samples.wired['mca/wired_chg_curr'][1],'5000000');
+assert.match(key('report-privacy').textContent,/不自动上传.*3 个场景的原始读数及权限位，不附带异常类别/);
+assert.doesNotMatch(JSON.stringify(preview),/不自动上传|运行日志|diag-verdict/);
+await statusForCompat({...fresh,ts:1});
+assert.equal(key('json').textContent,'');assert.equal(key('export').disabled,true);
+await statusForCompat({...fresh,source:'wireless'});
+const evidence = key('evidence').textContent;
+assert.equal(key('evidence-box').hidden,false);
+assert.match(evidence,/单位与正负方向未校准.*不能直接比较/);
+assert.match(evidence,/电池侧电流\nbattery\/current_now = -55000/);
+assert.match(evidence,/输入侧电流\nusb\/current_now = 2300000/);
+assert.match(evidence,/输入限流候选\nbattery\/input_current_limit = 500000 · 有写权限位/);
+assert.match(evidence,/可能为档位.*\nbattery\/charge_control_limit = 3/);
+assert.match(evidence,/厂商候选.*\nmca\/wired_chg_curr = 5000000/);
+assert.doesNotMatch(JSON.stringify(preview),/evidence|限流候选|电池侧/);
+assert.doesNotMatch(evidence,/ mA| µA/);
+sample=()=>({errno:0,stdout:'usb/online\tro\t1\nwireless/online\tro\t0\n.\n'});
+key('sample').dispatch('click');await tick();assert.match(key('progress').textContent,/不符/);
+assert.equal(key('evidence').textContent,evidence);
+await statusForCompat({...fresh,source:'wireless',sample_valid:false});
+assert.equal(key('sample').disabled,true);assert.equal(key('evidence-box').hidden,true);
+await statusForCompat({...fresh,source:'wireless'});
+sample=()=>new Promise(resolve=>{finish=resolve});
+key('sample').dispatch('click');await tick();await statusForCompat({...fresh,source:'wired'});
+finish({errno:0,stdout:'wireless/online\tro\t1\n.\n'});await tick();
+assert.match(key('progress').textContent,/不符/);assert.equal(key('evidence').textContent,evidence);
+await statusForCompat({...fresh,source:'wireless'});
+console.log('PASS: read-only current roles, raw units and conflicting or changing source samples');
 sample=()=>({errno:0,stdout:'usb/online\tro\t0\n'});
 key('sample').dispatch('click');await tick();assert.match(key('progress').textContent,/失败/);
 key('preview').dispatch('click');await tick();assert.deepEqual(JSON.parse(key('json').textContent),preview);
 key('clear').dispatch('click');assert.equal(key('json').textContent,'');
+assert.equal(key('evidence').textContent,'');assert.equal(key('evidence-box').hidden,true);
+assert.match(key('report-privacy').textContent,/不含场景样本，不附带异常类别/);
+console.log('PASS: local privacy summary follows consent and cleared samples without adding report fields');
 key('preview').dispatch('click');await tick();assert.deepEqual(JSON.parse(key('json').textContent).samples,{});
+async function collectPair(scene,battery,wireless) {
+  await statusForCompat({...fresh,source:scene});
+  key('scene').value=scene;
+  const rows=[`usb/online\tro\t${scene==='wired'?1:0}`,`wireless/online\tro\t${wireless}`,
+    `battery/current_now\tro\t${battery}`,'usb/current_now\tro\t2700000'];
+  sample=()=>({errno:0,stdout:rows.join('\n')+'\n.\n'});
+  key('sample').dispatch('click');await tick();
+  return key('evidence').textContent;
+}
+assert.match(await collectPair('wired','-2000000',0),/还缺未插电样本/);
+assert.match(await collectPair('none','0','?'),/在线信号不足，暂不对照/);
+assert.match(await collectPair('none','?',0),/不能用输入电流替代/);
+assert.match(await collectPair('none','0',0),/未插电 → 有线：电池侧原值 0 → -2000000/);
+assert.match(await collectPair('wireless','800000',1),/未插电 → 无线：电池侧原值 0 → 800000/);
+assert.doesNotMatch(JSON.stringify(await previewReport()),/推算倍率|还缺未插电|不能用输入/);
+key('clear').dispatch('click');
+console.log('PASS: scene pairs require consistent online signals and battery data; local guidance stays private');
 await statusForCompat({...fresh,effective_dry_run:false});assert.equal(key('sample').disabled,true);
 assert.equal(executedCmds.filter(c=>c.includes('lookup ')).length,beforeSampling);
 console.log('PASS: offline compatibility center, catalog validation, stale requests and redacted export');

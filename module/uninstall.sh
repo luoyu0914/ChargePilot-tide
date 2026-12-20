@@ -25,6 +25,22 @@ if [ -f "$PIDFILE" ]; then
   fi
 fi
 # A failed release must not be reported as successful or silently erased here.
+if grep -q '"restore_pending":[[:space:]]*true' "$MODDIR/runtime/status.json" 2>/dev/null; then
+  printf '%s\n' 'ChargePilot: HAL restore pending. Verify system charging settings.' >&2
+  exit 1
+fi
+for GUARD in "$MODDIR"/runtime/switch-*.guard; do
+  if [ -e "$GUARD" ]; then
+    printf '%s\n' 'ChargePilot: Stop or bypass unconfirmed. Verify system charging settings.' >&2
+    exit 1
+  fi
+done
+for LEASE in "$MODDIR"/runtime/limit-*.lease "$MODDIR"/runtime/limit-*.lease.pending; do
+  if [ -e "$LEASE" ]; then
+    printf '%s\n' 'ChargePilot: HAL limit record pending. Verify system charging settings.' >&2
+    exit 1
+  fi
+done
 for LEASE in "$MODDIR"/runtime/pjx110.lease*; do
   if [ -e "$LEASE" ]; then
     printf '%s\n' 'ChargePilot: Oplus restore pending. Verify system charging settings.' >&2

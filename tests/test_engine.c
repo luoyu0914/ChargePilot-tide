@@ -647,6 +647,10 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     /* Disable override to test auto:generic_psy */
     cfg.hal_override_enable = 0;
     cp_hal_t hal;
+    snprintf(p, sizeof(p), "%s/runtime", mod_p); mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/proc/sys/kernel/random", sys_p); mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/proc/sys/kernel/random/boot_id", sys_p);
+    write_str(p, "00000000-0000-0000-0000-000000000001");
     hal_init(&hal, mod_p, sys_p);
     hal_probe(&hal, &cfg);
     assert(strcmp(hal.backend_name, "auto:generic_psy") == 0);
@@ -719,13 +723,14 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     write_str(p, "2500000");
     assert(hal_read_sensors(&hal, &sens) == 0);
     assert(sens.wired_readback == 2500000);
-    assert(hal_apply_decision(&hal, &cfg, &sens, &dec, 103.0, false) == 0);
-    read_str(p, rb, sizeof(rb));
-    assert(strcmp(rb, "4000000") == 0);
-
+    assert(hal_apply_decision(&hal, &cfg, &sens, &dec, 103.0, false) != 0);
+    assert(hal.restore_yielded);
     hal_restore_defaults(&hal, false);
     read_str(p, rb, sizeof(rb));
-    assert(strcmp(rb, "9000000") == 0);
+    assert(strcmp(rb, "2500000") == 0);
+    puts("PASS: live OEM thermal takeover retains the lower limit");
+    hal.restore_yielded = false;
+    write_str(p, "9000000");
 
     sensor_snapshot_t source;
     assert(hal_read_source(&hal, &source) == 0 && source.src == CHG_SRC_WIRED);
@@ -753,7 +758,9 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     snprintf(hal.bypass_node, sizeof(hal.bypass_node), "%s", sys_p); /* directory: write fails */
     snprintf(hal.bypass_off_val, sizeof(hal.bypass_off_val), "0");
     hal.applied_bypass = true;
-    hal.applied_wired_ma = 1200;
+    dec.target_ma = 1200;
+    assert(hal_apply_decision(&hal, &cfg, &sens, &dec, 103.5, false) != 0);
+    assert(hal.applied_wired_ma == 1200);
     dec.target_ma = 6000;
     assert(hal_apply_decision(&hal, &cfg, &sens, &dec, 104, false) != 0);
     assert(hal.applied_bypass && !strcmp(hal.bypass_result, "disable_failed"));
@@ -766,6 +773,11 @@ static void test_config_hot_reload_and_hal_boundaries(void) {
     sens.src = CHG_SRC_NONE;
     hal_apply_decision(&hal, &cfg, &sens, &dec, 106, false);
     assert(hal.applied_bypass);
+    write_str(games_p, "1");
+    struct stat game_stat;
+    assert(!stat(games_p, &game_stat));
+    hal.bypass_identity = (limit_origin_t){.dev=game_stat.st_dev, .ino=game_stat.st_ino};
+    strcpy(hal.bypass_on_val, "1");
     snprintf(hal.bypass_node, sizeof(hal.bypass_node), "%s", games_p);
     hal_apply_decision(&hal, &cfg, &sens, &dec, 107, false);
     assert(!hal.applied_bypass && !strcmp(hal.bypass_result, "disable_ok"));
@@ -893,7 +905,619 @@ static void test_recovery(void) {
     puts("PASS: recovery tiers, cadence, ceiling and hard cutoff");
 }
 
+static void test_final_current_limits(void) {
+    cp_config_t cfg;
+    config_init_defaults(&cfg);
+    cp_engine_t eng;
+    engine_init(&eng);
+    cp_session_override_t session = CP_SESSION_OVERRIDE_EMPTY;
+    session.amp_ma = 500;
+    engine_input_t in = {.session=&session, .src=CHG_SRC_WIRED, .soc=50, .temp_deci_c=330,
+        .fg_pkg="", .hal_caps=HAL_CAP_WIRED_CURR | HAL_CAP_TRUE_BYPASS};
+    engine_decision_t d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_THERMAL && d.target_ma == 500 && d.session_active);
+    cfg.bypass_manual = 1;
+    d = engine_step(&eng, &cfg, &in);
+    assert(d.want_bypass && d.target_ma == 500);
+    cfg.bypass_manual = 0;
+    in.session = NULL;
+    cfg.night_enable = 1;
+    cfg.night_start_min = 1380;
+    cfg.night_end_min = 420;
+    cfg.night_max_ma = 500;
+    cfg.soc_limit_enable = 1;
+    cfg.soc_max = 80;
+    in.soc = 85;
+    d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_SOC_LIMIT_BYPASS && d.want_bypass && d.target_ma == 500);
+    in.local_min_of_day = 420;
+    in.hal_wired_max_ma = 700;
+    assert(engine_step(&eng, &cfg, &in).target_ma == 700);
+    in.hal_wired_max_ma = 0;
+    assert(engine_step(&eng, &cfg, &in).target_ma == cfg.bypass_pseudo_ma);
+    in.local_min_of_day = 0;
+    in.temp_deci_c = cfg.hard_cutoff_deci;
+    d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_HARD_CUTOFF && !d.want_charge_stop && d.target_ma == 500);
+    in.hal_caps |= HAL_CAP_CHARGE_DISABLE;
+    d = engine_step(&eng, &cfg, &in);
+    assert(d.state == ARB_HARD_CUTOFF && d.want_charge_stop && d.target_ma == 500);
+    engine_init(&eng);
+    cfg.night_enable = 0;
+    in.temp_deci_c = 330;
+    in.soc = 50;
+    in.hal_wired_max_ma = 700;
+    assert(engine_step(&eng, &cfg, &in).target_ma == 700);
+    in.src = CHG_SRC_WIRELESS;
+    in.hal_wireless_max_ma = 800;
+    assert(engine_step(&eng, &cfg, &in).target_ma == 800);
+    in.src = CHG_SRC_NONE;
+    assert(engine_step(&eng, &cfg, &in).target_ma == -1);
+    puts("PASS: session, night and channel ceilings survive protective and bypass decisions");
+}
+
+#ifdef CP_LIMIT_TEST
+#include <sys/wait.h>
+#include <errno.h>
+static int record_fault;
+ssize_t record_write(int fd, const void *data, size_t size) {
+    if (record_fault == ENOSPC) { errno = ENOSPC; return -1; }
+    return write(fd, data, record_fault ? size / 2 : size);
+}
+static int crash_phase, corrupt_phase;
+static const char *corrupt_path;
+static const char *takeover_path;
+static const char *async_path, *async_old, *async_new;
+static int reads;
+void limit_test_point(int phase) {
+    if (phase >= 4 && phase <= 7 && async_path) {
+        ++reads;
+        if (phase == 4) write_str(async_path, async_old);
+        if (phase == 6 && async_new) write_str(async_path, async_new);
+    }
+    if (phase == corrupt_phase && corrupt_path) write_str(corrupt_path, "broken");
+    if (phase == crash_phase) _exit(80 + phase);
+    if ((phase == 1 || phase == 8) && takeover_path) write_str(takeover_path, "300000");
+}
+
+static void test_async_controls(cp_hal_t clean, cp_config_t *cfg) {
+    sensor_snapshot_t sens = {.src=CHG_SRC_WIRED};
+    engine_decision_t d = {.state=ARB_THERMAL, .target_ma=500};
+    cp_hal_t h = clean;
+    char rb[64];
+    async_path = h.wired_node;
+    write_str(async_path, "900000");
+    async_old = "900000";
+    async_new = "500000";
+    assert(!hal_apply_decision(&h, cfg, &sens, &d, 1, false));
+    assert(reads == 3 && h.limit_confirmed && !strcmp(h.limit_command, "sent"));
+    assert(!hal_apply_decision(&h, cfg, &sens, &d, 2, false));
+    assert(reads == 3 && !strcmp(h.limit_command, "unchanged"));
+    d.target_ma = 600;
+    reads = 0;
+    async_old = "500000";
+    async_new = NULL;
+    assert(hal_apply_decision(&h, cfg, &sens, &d, 3, false));
+    assert(h.limit_unconfirmed && h.restore_yielded && reads == 4 && h.applied_wired_ma < 0);
+    async_path = NULL;
+    hal_restore_defaults(&h, false);
+    h = clean;
+    hal_load_limits(&h);
+    assert(h.restore_yielded && !h.restore_pending);
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "500000"));
+    hal_acknowledge_yield(&h);
+    puts("PASS: delayed limit confirms once; rejected step cannot restore prior baseline on restart");
+
+    async_path = h.wired_node;
+    async_old = "320000";
+    async_new = "600000";
+    reads = 0;
+    assert(hal_apply_decision(&h, cfg, &sens, &d, 4, false));
+    assert(reads == 1 && h.restore_yielded && !h.limit_confirmed);
+    hal_acknowledge_yield(&h);
+    async_path = NULL;
+    write_str(h.wired_node, "900000");
+    assert(!hal_apply_decision(&h, cfg, &sens, &d, 5, false));
+    async_path = h.wired_node;
+    async_old = "600000";
+    async_new = NULL;
+    hal_restore_defaults(&h, false);
+    async_path = NULL;
+    assert(h.restore_yielded && h.limit_unconfirmed && !h.restore_pending);
+    h = clean;
+    hal_load_limits(&h);
+    assert(h.restore_yielded && !h.restore_pending);
+    hal_acknowledge_yield(&h);
+    puts("PASS: third-party lower value stops polling; delayed restore is not replayed");
+
+    strcpy(clean.stop_node, clean.wireless_node);
+    strcpy(clean.stop_on_val, "0");
+    strcpy(clean.stop_off_val, "1");
+    h = clean;
+    d = (engine_decision_t){.state=ARB_HARD_CUTOFF, .want_charge_stop=true};
+    write_str(h.stop_node, "0");
+    assert(hal_apply_decision(&h, cfg, &sens, &d, 6, false));
+    assert(h.switch_pending == 1 && !h.applied_stop && !strcmp(h.stop_result, "blocked"));
+    hal_restore_defaults(&h, false);
+    read_str(h.stop_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "0"));
+    write_str(h.stop_node, "1");
+    hal_load_limits(&h);
+    assert(!h.switch_pending);
+    puts("PASS: pre-existing system stop is never claimed or released");
+    async_path = h.stop_node;
+    write_str(async_path, "1");
+    async_old = "1";
+    async_new = "0";
+    assert(!hal_apply_decision(&h, cfg, &sens, &d, 6, false) && h.applied_stop);
+    async_old = "0";
+    async_new = NULL;
+    d.state = ARB_THERMAL;
+    d.want_charge_stop = false;
+    assert(hal_apply_decision(&h, cfg, &sens, &d, 7, false));
+    assert(h.switch_pending == 1 && h.applied_stop && !strcmp(h.stop_result, "disable_ok"));
+    async_path = NULL;
+    hal_restore_defaults(&h, false);
+    read_str(h.stop_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "0"));
+    h = clean;
+    hal_load_limits(&h);
+    assert(h.switch_pending == 1);
+    write_str(h.stop_node, "1");
+    hal_load_limits(&h);
+    assert(!h.switch_pending);
+    puts("PASS: inverted stop tolerates stale read; unconfirmed resume retains guard and never retries");
+
+    strcpy(h.bypass_node, h.wireless_node);
+    strcpy(h.bypass_on_val, "0");
+    strcpy(h.bypass_off_val, "1");
+    d.want_bypass = true;
+    d.target_ma = 500;
+    async_path = h.bypass_node;
+    async_old = "1";
+    assert(hal_apply_decision(&h, cfg, &sens, &d, 8, false));
+    assert(h.switch_pending == 2 && !h.applied_bypass && !h.limit_command);
+    async_path = NULL;
+    hal_load_limits(&h);
+    assert(!h.switch_pending);
+    assert(!hal_apply_decision(&h, cfg, &sens, &d, 9, false));
+    char saved[CP_MAX_PATH+16];
+    snprintf(saved, sizeof(saved), "%s.original", h.bypass_node);
+    assert(!rename(h.bypass_node, saved));
+    write_str(h.bypass_node, "0");
+    cp_hal_t replaced = h;
+    hal_restore_defaults(&replaced, false);
+    read_str(h.bypass_node, rb, sizeof(rb));
+    assert(replaced.switch_pending == 2 && !strcmp(rb, "0"));
+    assert(!rename(saved, h.bypass_node));
+    puts("PASS: release refuses a replacement switch inode even with the expected value");
+    write_str(h.bypass_node, "1");
+    assert(hal_apply_decision(&h, cfg, &sens, &d, 10, false));
+    assert(h.switch_pending == 2);
+    hal_restore_defaults(&h, false);
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "500000"));
+    h = clean;
+    strcpy(h.bypass_node, h.wireless_node);
+    strcpy(h.bypass_on_val, "0");
+    strcpy(h.bypass_off_val, "1");
+    hal_load_limits(&h);
+    assert(!h.switch_pending && h.restore_pending);
+    hal_restore_defaults(&h, false);
+    puts("PASS: unconfirmed bypass and live switch drift block dependent limit writes and release");
+}
+
+static void test_record_faults(cp_hal_t clean, cp_config_t *cfg) {
+    sensor_snapshot_t s = {.src=CHG_SRC_WIRED};
+    char rb[64];
+    for (int i = 0; i < 2; ++i) {
+        cp_hal_t h = clean;
+        engine_decision_t d = {.state=ARB_THERMAL, .target_ma=500};
+        write_str(h.wired_node, "900000");
+        record_fault = i ? ENOSPC : 1;
+        assert(hal_apply_decision(&h, cfg, &s, &d, 1, false));
+        read_str(h.wired_node, rb, sizeof(rb));
+        assert(!strcmp(rb, "900000") && !h.touched_hardware);
+        record_fault = 0;
+        assert(!hal_apply_decision(&h, cfg, &s, &d, 2, false));
+        record_fault = i ? ENOSPC : 1;
+        d.target_ma = 400;
+        assert(hal_apply_decision(&h, cfg, &s, &d, 3, false));
+        read_str(h.wired_node, rb, sizeof(rb));
+        assert(!strcmp(rb, "500000") && h.applied_wired_ma == 500);
+        h = clean;
+        hal_load_limits(&h);
+        assert(h.restore_pending && !h.lease_blocked);
+        hal_restore_defaults(&h, false);
+        read_str(h.wired_node, rb, sizeof(rb));
+        assert(!strcmp(rb, "900000") && !h.restore_pending);
+        strcpy(h.stop_node, h.wireless_node);
+        strcpy(h.stop_on_val, "1");
+        strcpy(h.stop_off_val, "0");
+        write_str(h.stop_node, "0");
+        d = (engine_decision_t){.state=ARB_HARD_CUTOFF, .want_charge_stop=true};
+        assert(hal_apply_decision(&h, cfg, &s, &d, 4, false));
+        read_str(h.stop_node, rb, sizeof(rb));
+        assert(!strcmp(rb, "0") && !h.applied_stop);
+        record_fault = 0;
+    }
+    puts("PASS: short record writes and ENOSPC block new limits and stop; committed baseline survives restart");
+}
+
+static void test_channel_guards(cp_hal_t clean, cp_config_t *cfg) {
+    cp_hal_t h = clean;
+    sensor_snapshot_t s = {.src=CHG_SRC_WIRED};
+    engine_decision_t d = {.state=ARB_THERMAL, .target_ma=500};
+    char rb[64], lease[CP_MAX_PATH+64], pending[CP_MAX_PATH+80];
+    snprintf(lease, sizeof(lease), "%s/runtime/limit-wired.lease", h.moddir);
+    snprintf(pending, sizeof(pending), "%s.pending", lease);
+    const int phases[] = {1, 2, 8};
+    for (size_t i = 0; i < sizeof(phases)/sizeof(*phases); ++i) {
+        h = clean;
+        write_str(h.wired_node, "900000");
+        d.target_ma = 500;
+        assert(!hal_apply_decision(&h, cfg, &s, &d, 1, false));
+        corrupt_phase = phases[i];
+        corrupt_path = pending;
+        d.target_ma = 400;
+        if (corrupt_phase == 8) hal_restore_defaults(&h, false);
+        else assert(hal_apply_decision(&h, cfg, &s, &d, 2, false));
+        corrupt_path = NULL;
+        assert(h.lease_blocked);
+        hal_restore_defaults(&h, false);
+        h = clean;
+        hal_load_limits(&h);
+        assert(h.lease_blocked && !h.restore_pending);
+        read_str(h.wired_node, rb, sizeof(rb));
+        assert(!strcmp(rb, corrupt_phase == 2 ? "400000" : "500000"));
+        assert(!unlink(pending));
+        if (corrupt_phase == 1) assert(!unlink(lease));
+    }
+    puts("PASS: staged record corruption before store, after store and during release blocks replay");
+    h = clean;
+    d.target_ma = 500;
+    write_str(h.wired_node, "900000");
+    write_str(h.wireless_node, "1800");
+    assert(!hal_apply_decision(&h, cfg, &s, &d, 1, false));
+    s.src = CHG_SRC_WIRELESS;
+    assert(!hal_apply_decision(&h, cfg, &s, &d, 2, false));
+    write_str(pending, "broken");
+    hal_restore_defaults(&h, false);
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "500000") && h.lease_blocked);
+    read_str(h.wireless_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "1800"));
+    h = clean;
+    hal_load_limits(&h);
+    assert(h.lease_blocked && !h.restore_pending && !access(pending, F_OK));
+    assert(!unlink(pending) && !unlink(lease));
+    puts("PASS: corrupt pending record cannot be overwritten on release; independent channel restores");
+
+    h = clean;
+    s.src = CHG_SRC_WIRED;
+    write_str(h.wired_node, "900000");
+    assert(!hal_apply_decision(&h, cfg, &s, &d, 3, false));
+    write_str(lease, "broken");
+    d.target_ma = 700;
+    assert(hal_apply_decision(&h, cfg, &s, &d, 4, false));
+    hal_restore_defaults(&h, false);
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "500000") && h.lease_blocked);
+    read_str(lease, rb, sizeof(rb));
+    assert(!strcmp(rb, "broken") && !unlink(lease));
+    puts("PASS: damaged live lease blocks a step and release without erasing evidence");
+
+    h = clean;
+    write_str(h.wired_node, "900000");
+    assert(!unlink(h.wireless_node) && !symlink(h.wired_node, h.wireless_node));
+    for (int i = 0; i < 2; ++i) {
+        h = clean;
+        s.src = i ? CHG_SRC_WIRELESS : CHG_SRC_WIRED;
+        assert(hal_apply_decision(&h, cfg, &s, &d, 5+i, false));
+        read_str(h.wired_node, rb, sizeof(rb));
+        assert(!strcmp(rb, "900000") && !h.touched_hardware);
+    }
+    assert(!unlink(h.wireless_node));
+    puts("PASS: two channel names for one node cannot apply different units or own two leases");
+}
+
+static void test_late_driver(cp_hal_t clean, cp_config_t *cfg) {
+    sensor_snapshot_t sens = {.src=CHG_SRC_WIRED};
+    engine_decision_t d = {.state=ARB_THERMAL, .target_ma=500};
+    char rb[64];
+    /* A delayed store can still show the old confirmed value after process death. */
+    for (int release=0; release<2; ++release) {
+        cp_hal_t h = clean;
+        write_str(h.wired_node, "900000");
+        assert(!hal_apply_decision(&h, cfg, &sens, &d, 1, false));
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            async_path = h.wired_node;
+            async_old = "500000";
+            async_new = NULL;
+            crash_phase = 7;
+            if (release) hal_restore_defaults(&h, false);
+            else {
+                d.target_ma = 400;
+                hal_apply_decision(&h, cfg, &sens, &d, 2, false);
+            }
+            _exit(1);
+        }
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 87);
+        h = clean;
+        hal_load_limits(&h);
+        hal_restore_defaults(&h, false);
+        read_str(h.wired_node, rb, sizeof(rb));
+        assert(!strcmp(rb, "500000") && h.restore_yielded && !h.restore_pending);
+        usleep(30000);
+        const char *late = release ? "900000" : "400000";
+        write_str(h.wired_node, late);
+        h = clean;
+        hal_load_limits(&h);
+        hal_restore_defaults(&h, false);
+        read_str(h.wired_node, rb, sizeof(rb));
+        assert(!strcmp(rb, late) && h.restore_yielded && !h.restore_pending);
+        hal_acknowledge_yield(&h);
+        assert(!h.restore_yielded);
+    }
+    puts("PASS: late step and release after crash cannot replay a stale matching lease");
+    cp_hal_t h = clean;
+    write_str(h.wired_node, "500000");
+    assert(!hal_apply_decision(&h, cfg, &sens, &d, 3, false));
+    assert(h.applied_wired_ma < 0 && !h.touched_hardware);
+    hal_restore_defaults(&h, false);
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(!strcmp(rb,"500000"));
+    puts("PASS: pre-existing matching limit grants no release ownership");
+    write_str(h.wired_node, "900000");
+    assert(!hal_apply_decision(&h, cfg, &sens, &d, 4, false));
+    takeover_path = h.wired_node;
+    hal_restore_defaults(&h, false);
+    takeover_path = NULL;
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "300000") && h.restore_yielded && !h.restore_pending);
+    write_str(h.wired_node, "500000");
+    h = clean;
+    hal_load_limits(&h);
+    hal_restore_defaults(&h, false);
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "500000") && h.restore_yielded && !h.restore_pending);
+    hal_acknowledge_yield(&h);
+    puts("PASS: observed takeover during release invalidates a later same-value match");
+
+    h = clean;
+    write_str(h.wired_node, "900000");
+    assert(!hal_apply_decision(&h, cfg, &sens, &d, 5, false));
+    d.target_ma = 400;
+    takeover_path = h.wired_node;
+    assert(hal_apply_decision(&h, cfg, &sens, &d, 6, false));
+    takeover_path = NULL;
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(h.restore_yielded && !strcmp(rb, "300000"));
+    write_str(h.wired_node, "500000");
+    hal_restore_defaults(&h, false);
+    h = clean;
+    hal_load_limits(&h);
+    hal_restore_defaults(&h, false);
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "500000") && h.restore_yielded && !h.restore_pending);
+    hal_acknowledge_yield(&h);
+    puts("PASS: observed takeover during a staged step revokes live and persisted ownership");
+}
+
+static void test_hot_bypass(cp_hal_t h, cp_config_t *cfg) {
+    sensor_snapshot_t sens = {.src=CHG_SRC_WIRED};
+    engine_decision_t d = {.state=ARB_BYPASS_ACTIVE, .want_bypass=true, .target_ma=500};
+    strcpy(h.bypass_node, h.wireless_node);
+    strcpy(h.bypass_on_val, "1");
+    strcpy(h.bypass_off_val, "0");
+    write_str(h.wired_node, "1500000");
+    write_str(h.bypass_node, "0");
+    assert(!hal_apply_decision(&h, cfg, &sens, &d, 1, false));
+    d = (engine_decision_t){.state=ARB_HARD_CUTOFF, .target_ma=1000};
+    assert(!hal_apply_decision(&h, cfg, &sens, &d, 2, false));
+    assert(!h.applied_bypass && !strcmp(h.limit_command, "retained"));
+    char rb[64];
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "500000"));
+    puts("PASS: hard cutoff without a stop interface never raises an existing bypass ceiling");
+    d = (engine_decision_t){.state=ARB_BYPASS_ACTIVE, .want_bypass=true, .target_ma=1200};
+    assert(!hal_apply_decision(&h, cfg, &sens, &d, 3, false));
+    write_str(h.bypass_node, "unexpected");
+    d = (engine_decision_t){.state=ARB_HARD_CUTOFF, .target_ma=500, .want_charge_stop=true};
+    assert(hal_apply_decision(&h, cfg, &sens, &d, 4, false));
+    assert(h.switch_pending == 2 && h.applied_wired_ma == 500 && !h.applied_stop);
+    hal_restore_defaults(&h, false);
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "500000"));
+    read_str(h.bypass_node, rb, sizeof(rb));
+    assert(!strcmp(rb, "unexpected"));
+    write_str(h.bypass_node, "0");
+    h.applied_bypass = false;
+    hal_load_limits(&h);
+    assert(!h.switch_pending && h.restore_pending);
+    hal_restore_defaults(&h, false);
+    puts("PASS: lower thermal cap precedes uncertain bypass release and stays in place");
+}
+
+static void test_interrupted_limit(cp_hal_t clean, cp_config_t *cfg) {
+    sensor_snapshot_t sens = {.src=CHG_SRC_WIRED};
+    char rb[64];
+    for (int existing = 0; existing <= 1; ++existing) {
+        for (int phase = 1; phase <= 3; ++phase) {
+            cp_hal_t h = clean;
+            engine_decision_t dec = {.state=ARB_THERMAL, .target_ma=500};
+            write_str(h.wired_node, "900000");
+            if (existing) assert(!hal_apply_decision(&h, cfg, &sens, &dec, 1, false));
+            pid_t pid = fork();
+            assert(pid >= 0);
+            if (!pid) {
+                crash_phase = phase;
+                dec.target_ma = 600;
+                hal_apply_decision(&h, cfg, &sens, &dec, 2, false);
+                _exit(1);
+            }
+            int status;
+            assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 80 + phase);
+            if (!existing && phase == 1) write_str(h.wired_node, "600000");
+            h = clean;
+            hal_load_limits(&h);
+            hal_restore_defaults(&h, false);
+            read_str(h.wired_node, rb, sizeof(rb));
+            /* Even phase 1 cannot prove that a delayed store was never issued. */
+            bool uncertain = phase != 3;
+            assert(!h.restore_pending && !h.lease_blocked && h.restore_yielded == uncertain);
+            const char *expected = existing && phase == 1 ? "500000" : uncertain ? "600000" : "900000";
+            assert(!strcmp(rb, expected));
+            h = clean;
+            hal_load_limits(&h);
+            assert(h.restore_yielded == uncertain && !h.restore_pending);
+            hal_acknowledge_yield(&h);
+            assert(!h.restore_yielded);
+            h = clean;
+            hal_load_limits(&h);
+            assert(!h.restore_yielded && !h.restore_pending && !h.lease_blocked);
+        }
+    }
+    puts("PASS: uncertain staged limit survives another restart until acknowledgement");
+    puts("PASS: first store and step change interrupted before store, before commit and after commit");
+    engine_decision_t dec = {.state=ARB_THERMAL, .target_ma=500};
+    takeover_path = clean.wired_node;
+    assert(hal_apply_decision(&clean, cfg, &sens, &dec, 3, false) != 0);
+    takeover_path = NULL;
+    read_str(clean.wired_node, rb, sizeof(rb));
+    assert(clean.restore_yielded && !strcmp(rb, "300000"));
+    hal_acknowledge_yield(&clean);
+    puts("PASS: external writer during journal staging wins without replay");
+}
+#endif
+
+static void test_limit_release(void) {
+    char dir[CP_MAX_PATH], saved[CP_MAX_PATH];
+    const char *tmp = getenv("TMPDIR");
+    assert(tmp && *tmp);
+    snprintf(dir, sizeof(dir), "%s/release_XXXXXX", tmp);
+    assert(mkdtemp(dir));
+    cp_config_t cfg;
+    config_init_defaults(&cfg);
+    cp_hal_t h;
+    char runtime[CP_MAX_PATH], boot[CP_MAX_PATH];
+    snprintf(runtime, sizeof(runtime), "%s/runtime", dir);
+    mkdir_p(runtime);
+    snprintf(boot, sizeof(boot), "%s/proc/sys/kernel/random", dir); mkdir_p(boot);
+    snprintf(boot, sizeof(boot), "%s/proc/sys/kernel/random/boot_id", dir);
+    write_str(boot, "00000000-0000-0000-0000-000000000001");
+    hal_init(&h, dir, dir);
+    h.control_configured = true;
+    h.caps = HAL_CAP_WIRED_CURR | HAL_CAP_WIRELESS_CURR;
+    h.wired_unit_ua = true;
+    h.wireless_unit_ua = false;
+    snprintf(h.wired_node, sizeof(h.wired_node), "%s/w", dir);
+    snprintf(h.wireless_node, sizeof(h.wireless_node), "%s/q", dir);
+    snprintf(saved, sizeof(saved), "%s/saved", dir);
+#ifdef CP_LIMIT_TEST
+    test_record_faults(h, &cfg);
+    test_channel_guards(h, &cfg);
+    test_late_driver(h, &cfg);
+    test_hot_bypass(h, &cfg);
+    test_interrupted_limit(h, &cfg);
+    test_async_controls(h, &cfg);
+#endif
+    char rb[64];
+    sensor_snapshot_t sens = {.src=CHG_SRC_WIRED};
+    engine_decision_t dec = {.state=ARB_THERMAL, .target_ma=500};
+    const char *bad[] = {"0", "-1", "700000junk", "999999999999999999999999999999"};
+    for (size_t i=0; i<sizeof(bad)/sizeof(*bad); ++i) {
+        write_str(h.wired_node, bad[i]);
+        assert(hal_apply_decision(&h, &cfg, &sens, &dec, 1, false) != 0);
+        read_str(h.wired_node, rb, sizeof(rb));
+        assert(!strcmp(rb,bad[i]) && !h.touched_hardware);
+    }
+    write_str(h.wired_node, "700000");
+    assert(!hal_apply_decision(&h, &cfg, &sens, &dec, 2, false));
+    char lease[CP_MAX_PATH];
+    snprintf(lease, sizeof(lease), "%s/limit-wired.lease", runtime);
+    struct stat original, after;
+    assert(!stat(lease, &original));
+    for (int i=0; i<50; ++i) assert(!hal_apply_decision(&h, &cfg, &sens, &dec, 3+i, false));
+    assert(!stat(lease, &after) && original.st_ino == after.st_ino);
+    puts("PASS: steady target preserves committed record across 50 polls");
+    write_str(h.wireless_node, "2200");
+    sens.src = CHG_SRC_WIRELESS;
+    assert(!hal_apply_decision(&h, &cfg, &sens, &dec, 3, false));
+    assert(!rename(h.wired_node, saved) && !mkdir(h.wired_node, 0700));
+    hal_restore_defaults(&h, false);
+    assert(h.restore_pending && h.touched_hardware && h.applied_wired_ma == 500);
+    assert(h.applied_wireless_ma == -1 && hal_probe(&h, &cfg) != 0);
+    read_str(h.wireless_node, rb, sizeof(rb));
+    assert(!strcmp(rb,"2200"));
+    write_str(h.wireless_node,"1700");
+    assert(!rmdir(h.wired_node) && !rename(saved, h.wired_node));
+    hal_restore_defaults(&h, true);
+    assert(h.restore_pending);
+    assert(!chmod(h.wired_node, 0444));
+    hal_restore_defaults(&h, false);
+    assert(h.restore_pending);
+    assert(!chmod(h.wired_node, 0600));
+    hal_restore_defaults(&h, false);
+    assert(!h.restore_pending && !h.touched_hardware && !h.restore_yielded);
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(!strcmp(rb,"700000"));
+    read_str(h.wireless_node, rb, sizeof(rb));
+    assert(!strcmp(rb,"1700"));
+    puts("PASS: failed release retains original per channel; low baseline, units, dry-run and retry");
+
+    sens.src = CHG_SRC_WIRED;
+    assert(!hal_apply_decision(&h, &cfg, &sens, &dec, 4, false));
+    write_str(h.wired_node, "320000");
+    hal_restore_defaults(&h, false);
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(h.restore_yielded && !h.restore_pending && !strcmp(rb,"320000"));
+    h.restore_yielded = false;
+    write_str(h.wired_node, "900000");
+    assert(!hal_apply_decision(&h, &cfg, &sens, &dec, 5, false));
+    assert(!rename(h.wired_node, saved));
+    write_str(h.wired_node, "500000");
+    hal_restore_defaults(&h, false);
+    read_str(h.wired_node, rb, sizeof(rb));
+    assert(h.restore_yielded && !h.restore_pending && !strcmp(rb,"500000"));
+    h.restore_yielded = false;
+    h.applied_stop = h.applied_bypass = h.touched_hardware = true;
+    snprintf(h.bypass_node, sizeof(h.bypass_node), "%s", dir);
+    snprintf(h.stop_node, sizeof(h.stop_node), "%s/q", dir);
+    strcpy(h.stop_off_val, "0");
+    strcpy(h.bypass_off_val, "0");
+    write_str(h.stop_node, "1");
+    strcpy(h.stop_on_val, "1");
+    strcpy(h.bypass_on_val, "1");
+    assert(!stat(h.stop_node, &after));
+    h.stop_identity = (limit_origin_t){.dev=after.st_dev, .ino=after.st_ino};
+    write_str(h.wired_node, "1");
+    assert(!stat(h.wired_node, &after));
+    h.bypass_identity = (limit_origin_t){.dev=after.st_dev, .ino=after.st_ino};
+    hal_restore_defaults(&h, false);
+    read_str(h.stop_node, rb, sizeof(rb));
+    assert(h.restore_pending && h.applied_bypass && h.applied_stop && !strcmp(rb,"1"));
+    snprintf(h.bypass_node, sizeof(h.bypass_node), "%s/w", dir);
+    hal_restore_defaults(&h, false);
+    read_str(h.stop_node, rb, sizeof(rb));
+    assert(!h.restore_pending && !h.applied_bypass && !h.applied_stop && !strcmp(rb,"0"));
+    puts("PASS: failed bypass release does not resume a held stop");
+    assert(!unlink(boot) && !rmdir(runtime));
+    for (int i=0; i<4; i++) {
+        *strrchr(boot, '/') = 0;
+        assert(!rmdir(boot));
+    }
+    assert(!unlink(saved) && !unlink(h.wired_node) && !unlink(h.wireless_node) && !rmdir(dir));
+    puts("PASS: release yields on changed readback or replacement node at the same path");
+}
+
 int main(void) {
+    test_limit_release();
+    test_final_current_limits();
     test_recovery();
     test_night_cross_midnight();
     test_arbitration_priorities();

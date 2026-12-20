@@ -10,17 +10,8 @@ AUTHOR=$(sed -n 's/^author=//p' "$MODPATH/module.prop")
 ui_print "- Installing ChargePilot-tide $VERSION (by $AUTHOR)"
 
 # Preserve existing user configuration across upgrades
-if [ -f "$OLD_MOD/config.conf" ]; then
-  ui_print "- Preserving existing config.conf"
-  cp -f "$OLD_MOD/config.conf" "$MODPATH/config.conf"
-fi
-if [ -f "$OLD_MOD/games.list" ]; then
-  ui_print "- Preserving existing games.list"
-  cp -f "$OLD_MOD/games.list" "$MODPATH/games.list"
-fi
-
 mkdir -p "$MODPATH/runtime" || abort "! Cannot create ChargePilot-tide runtime directory"
-for REL in app-rules.conf runtime/cloud-apps.tsv; do
+for REL in config.conf games.list app-rules.conf runtime/cloud-apps.tsv; do
   if [ -f "$OLD_MOD/$REL" ]; then
     ui_print "- Preserving $REL"
     cp -f "$OLD_MOD/$REL" "$MODPATH/$REL" || abort "! Failed to preserve $REL"

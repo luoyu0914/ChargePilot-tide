@@ -253,13 +253,15 @@ int main(int argc, char **argv) {
     cp_engine_t engine;
     engine_init(&engine);
 
-    bool auto_dry_run = !hal_has_writable_control(&hal);
+    hal_load_limits(&hal);
+    bool auto_dry_run = hal.boot_unavailable || !hal_has_writable_control(&hal);
     telemetry_log(&tel, "INFO",
                   "ChargePilot-tide v%s started (device=%s backend=%s caps=0x%x dry_run=%d auto_dry_run=%d)",
                   CP_VERSION, hal.device, hal.backend_name, hal.caps, cfg.dry_run, auto_dry_run ? 1 : 0);
 
     if (auto_dry_run) {
         telemetry_log(&tel, "WARN",
+                      hal.boot_unavailable ? "boot identity unavailable; generic control disabled" :
                       "no configured writable control; automatic probes are observation only");
     }
 
@@ -272,6 +274,9 @@ int main(int argc, char **argv) {
     snprintf(last_sens.protocol, sizeof(last_sens.protocol), "None");
     double last_full_s = -1000.0;
     bool sample_failed = false;
+    unlink(reprobe_path); /* A trigger left by an older process cannot acknowledge a new warning. */
+    bool deferred_probe = false;
+    int retries = 0;
     bool prev_effective_dry_run = (cfg.dry_run != 0) || auto_dry_run;
 
     while (!g_stop) {
@@ -289,25 +294,43 @@ int main(int argc, char **argv) {
                           reloaded, charge_mode_name(cfg.charge_mode), cfg.dry_run);
         }
 
-        /* Handle explicit WebUI re-probe trigger or HAL override changes */
-        bool want_reprobe = hal_changed || file_exists(reprobe_path);
+        /* Keep the old paths until release is complete. A failed release
+         * pauses policy writes; only an explicit probe restarts the retry budget. */
+        bool explicit_probe = file_exists(reprobe_path);
+        bool want_reprobe = hal_changed || explicit_probe;
+        bool entering_dry = cfg.dry_run && !prev_effective_dry_run;
+        if (explicit_probe) unlink(reprobe_path);
         if (want_reprobe) {
             engine.game_grace = (game_grace_t){0};
-            if (file_exists(reprobe_path)) unlink(reprobe_path);
+            deferred_probe = true;
+        }
+        if (explicit_probe) {
+            retries = 0;
+            /* Only a subsequent active probe acknowledges a prior takeover. */
+            if (!cfg.dry_run) hal_acknowledge_yield(&hal);
+        }
+        bool retry = hal.restore_pending && !cfg.dry_run && retries < 2;
+        if (retry) ++retries;
+        if (retry || (!hal.restore_pending && (want_reprobe || entering_dry))) {
             hal_restore_defaults(&hal, false);
+        }
+        if (deferred_probe && !hal.restore_pending) {
+            tel.mismatch_samples = 0;
             hal_probe(&hal, &cfg);
+            hal_load_limits(&hal);
             if (!run_once) op_control_start(&hal);
-            auto_dry_run = !hal_has_writable_control(&hal);
+            auto_dry_run = hal.boot_unavailable || !hal_has_writable_control(&hal);
+            want_reprobe = true;
+            deferred_probe = false;
             telemetry_log(&tel, "INFO", "HAL re-probed (backend=%s caps=0x%x auto_dry_run=%d)",
                           hal.backend_name, hal.caps, auto_dry_run ? 1 : 0);
         }
-
-        /* If transitioning from active control into Dry-Run, restore OEM defaults immediately */
-        bool effective_dry_run = (cfg.dry_run != 0) || auto_dry_run;
-        if (effective_dry_run && !prev_effective_dry_run) {
-            hal_restore_defaults(&hal, false);
-            telemetry_log(&tel, "INFO", "entered Dry-Run mode; restored OEM defaults");
+        if (hal.op_scope == OP_NONE) {
+            auto_dry_run = hal.boot_unavailable || hal.switch_pending || hal.lease_blocked || hal.restore_pending || hal.restore_yielded || !hal_has_writable_control(&hal);
+            if (!hal.restore_pending) retries = 0;
         }
+        bool effective_dry_run = (cfg.dry_run != 0) || auto_dry_run;
+        if (entering_dry) telemetry_log(&tel, "INFO", "entered Dry-Run mode");
         prev_effective_dry_run = effective_dry_run;
         if (effective_dry_run) {
             session = CP_SESSION_OVERRIDE_EMPTY;
@@ -514,7 +537,13 @@ int main(int argc, char **argv) {
             auto_dry_run=effective_dry_run=true;
         }
         hal_apply_decision(&hal, effective, &sens, &dec, now_s, effective_dry_run);
-        if (hal.op_scope == OP_PJX_15_6118) {
+        if (!effective_dry_run && !hal.limit_unconfirmed && !dec.want_charge_stop && dec.state != ARB_HARD_CUTOFF &&
+            (hal.boot_unavailable || hal.restore_yielded || hal.lease_blocked) && hal.touched_hardware)
+            hal_restore_defaults(&hal, false);
+        if (hal.boot_unavailable || hal.switch_pending || hal.lease_blocked || hal.restore_pending || hal.restore_yielded) {
+            auto_dry_run = effective_dry_run = true;
+            dec.next_charge_action = CHARGE_NO_ACTION;
+        } else if (hal.op_scope == OP_PJX_15_6118) {
             auto_dry_run = !hal_has_writable_control(&hal);
             if (auto_dry_run || !(hal.op_control.armed&OP_STOP)) dec.next_charge_action=CHARGE_NO_ACTION;
             if (!auto_dry_run && !in.oplus_current) dec.target_ma=0;
@@ -551,15 +580,19 @@ int main(int argc, char **argv) {
         sleep_interruptible(wait_s);
     }
 
-    /* Always restore OEM defaults on clean shutdown if hardware was ever modified */
-    hal_restore_defaults(&hal, false);
+    /* A pending generic release in observation mode is not permission to retry. */
+    if (!hal.restore_pending) hal_restore_defaults(&hal, false);
     engine_report_session(&last_dec, NULL);
-    const bool pending_restore = hal.op_control.held != 0;
-    auto_dry_run = !hal_has_writable_control(&hal);
-    snprintf(last_dec.reason, sizeof(last_dec.reason), "%s", pending_restore ? "oplus_restore_pending" : "daemon_stopped_restored");
+    const bool pending_restore = hal.op_control.held != 0 || hal.switch_pending || hal.lease_blocked || hal.restore_pending;
+    auto_dry_run = hal.boot_unavailable || hal.switch_pending || hal.lease_blocked || hal.restore_pending || hal.restore_yielded || !hal_has_writable_control(&hal);
+    const char *reason = hal.op_control.held ? "oplus_restore_pending" :
+                         hal.switch_pending ? "hal_switch_unconfirmed" :
+                         (hal.lease_blocked || hal.restore_pending) ? "hal_restore_pending" :
+                         hal.restore_yielded ? "hal_restore_yielded" :
+                         hal.boot_unavailable ? "boot_identity_unavailable" : "daemon_stopped_restored";
+    snprintf(last_dec.reason, sizeof(last_dec.reason), "%s", reason);
     telemetry_write_status(&tel, false, auto_dry_run, &cfg, &cfg, &hal, &last_sens, &last_dec, SCREEN_UNKNOWN, "");
-    telemetry_log(&tel, pending_restore ? "WARN" : "INFO", "%s", pending_restore ?
-                  "stopped; Oplus restore pending" : "ChargePilot-tide stopped; release completed");
+    telemetry_log(&tel, pending_restore ? "WARN" : "INFO", "stopped; %s", reason);
 
     app_policy_destroy(policy);
     close(lock_fd);

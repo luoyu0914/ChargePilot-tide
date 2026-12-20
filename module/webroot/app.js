@@ -323,10 +323,10 @@
 
   }
 
-  const UI_VERSION = "1.3.0";
+  const UI_VERSION = "1.4.0";
   const signals = {hold: "保持", tighten_upper: "实温触发收紧", tighten_forecast: "预测触发收紧", relax_candidate: "可尝试回升"};
-  const outcomes = {enable_ok: "开启命令成功", disable_ok: "关闭命令成功", enable_failed: "开启失败", disable_failed: "关闭失败", none: "尚未调用"};
-  const currentResults = {step_readback:"原厂档位已回读", step_pending:"等待档位回读", no_svooc:"未下发 SuperVOOC 档位", deferred: "等待旁路关闭，保留较低上限", idle: "未下发", observe: "仅观察", unsupported: "无可写节点", failed: "写入失败", ok: "已写入或回读一致"};
+  const outcomes = {blocked:"初始状态或节点未确认，未写入", enable_ok: "开启命令成功", disable_ok: "关闭命令成功", enable_failed: "开启失败", disable_failed: "关闭失败", none: "尚未调用"};
+  const currentResults = {retained:"保护期间保留较低上限", step_readback:"原厂档位已回读", step_pending:"等待档位回读", no_svooc:"未下发 SuperVOOC 档位", deferred: "等待旁路关闭，保留较低上限", idle: "未下发", observe: "仅观察", unsupported: "无可写节点", failed: "写入失败", ok: "已处理（旧版未分层）", unconfirmed: "命令已发送，回读未确认"};
   const ma = n => Number.isFinite(n) && n > 0 ? n + " mA" : "—";
   const signed = n => (n > 0 ? "+" : "") + n;
   const temp = n => Number.isFinite(n) ? n.toFixed(1) + " °C" : "—";
@@ -370,14 +370,65 @@
       error:"规则或名单读取失败，请重新读取。", packages_error:"安装名单不可用，请检查管理器授权。",
       labels_error:({reader:"名称读取器启动失败或超时", bridge:"名称传输不完整", packages:"名称名单读取失败", empty:"未读取到有效名称"})[stats.labelError] + "，仍可按包名搜索。", ready: stats.labels < stats.installed ? "部分名称缺失，可按包名搜索或重新读取。" : "已读取当前用户的名单。"})[stats.state];
   }
+  // Attribute names suggest what to compare, not what the driver actually enforces.
+  function limitRole(node) {
+    const attr = String(node || "").split("/").pop();
+    if (/^charge_control_limit(_max)?$/.test(attr)) return "可能为档位";
+    if (attr === "input_current_limit") return "输入侧上限候选";
+    if (attr === "current_max") return "电流上限候选";
+    if (/^constant_charge_current(_max)?$/.test(attr)) return "恒流设置候选";
+    return "接口含义待核实";
+  }
+  function limitPath(node, unit) {
+    if (!node) return "未发现";
+    const role = limitRole(node);
+    const scale = role === "可能为档位" ? "不换算" :
+      unit === "uA" || unit === "mA" ? "按 " + unit + " 解读" : "单位未知";
+    return `${node}（${role} · ${scale}）`;
+  }
+  function showVerdict(text, warn = false) {
+    const box = $("diag-verdict");
+    if (box.textContent !== text) box.textContent = text;
+    box.classList.toggle("warn", warn);
+  }
+  function chargingVerdict(s, historical, missing, scaled, comparable) {
+    if (historical) return showVerdict("仅有历史读数，无法判断当前充电状态。", true);
+    if (s.stop_unconfirmed || s.bypass_unconfirmed)
+      return showVerdict("停充或旁路状态未确认，请先核对系统设置和下方开关记录。", true);
+    if (s.limit_result === "unconfirmed" || s.limit_check === "unconfirmed")
+      return showVerdict("限流写入后未确认，请核对系统充电设置，不要反复重试。", true);
+    if (s.restore_pending || s.restore_yielded || s.oplus?.native?.result === "restore_pending")
+      return showVerdict("原设置未确认恢复或控制已让出，请先核对系统充电设置。", true);
+    if (missing) return showVerdict("采样中断，等待实时读数恢复。", true);
+    if (s.source === "none") return showVerdict("未接电源，暂无充电限流请求。");
+    if (s.effective_dry_run) return showVerdict("仅观察：显示的是计划上限，模块未执行限流。");
+    if (s.oplus?.native?.armed) {
+      if (s.limit_result === "failed") return showVerdict("原厂档位请求失败，请查看一加控制面板。", true);
+      if (s.limit_result === "step_pending") return showVerdict("正在等待原厂档位回读，尚未确认。", true);
+      return showVerdict("一加原生策略：原厂档位不等于电池实测电流。");
+    }
+    if (s.limit_result === "failed" || s.limit_command === "failed" || s.limit_command === "blocked")
+      return showVerdict("本轮限流未完成，请核对接口权限和系统设置。", true);
+    if (s.limit_result === "retained" || s.limit_result === "deferred")
+      return showVerdict("保留了更低的电流上限，本轮未提高限流值。");
+    if (s.limit_result === "unsupported") return showVerdict("当前通道没有可用的限流接口。");
+    if (s.effective_dry_run !== false || !scaled || s.limit_result !== "ok" || s.limit_check !== "match")
+      return showVerdict("缺少可核对的限流信息，暂不能判断效果。");
+    if (comparable && s.limit_effect === "divergent" && s.limit_mismatch_samples >= 3)
+      return showVerdict("节点回读一致，但电池电流连续偏高。请核对下方读数和单位。", true);
+    return showVerdict("限流节点已核对，尚不能确认实际充电效果。");
+  }
   function renderCharging(s, historical, missing, currentAvailable, watts) {
     const h = s.hal || {}, wired = s.source === "wired", wireless = s.source === "wireless";
     const active = !missing && (wired || wireless);
     const node = wired ? h.wired_node : h.wireless_node;
     const raw = wired ? s.wired_readback : s.wireless_readback;
     const unit = wired ? h.wired_unit : h.wireless_unit;
-    const readback = active && node && Number.isFinite(raw) && raw >= 0 && (unit === "uA" || unit === "mA")
-      ? (unit === "uA" ? raw / 1000 : raw) + " mA" : "—";
+    const role = limitRole(node);
+    const rawValid = active && node && Number.isSafeInteger(raw) && raw >= 0;
+    const scaled = rawValid && role !== "可能为档位" && (unit === "uA" || unit === "mA");
+    const readback = scaled ? (unit === "uA" ? raw / 1000 : raw) + " mA" :
+      rawValid ? `原值 ${raw} · 不换算` : "—";
     const cfg = configReady ? state.config : {};
     const userWired = s.global_wired_ma ?? Number(cfg.MAX_MA_WIRED);
     const userWireless = s.global_wireless_ma ?? Number(cfg.MAX_MA_WIRELESS);
@@ -402,21 +453,52 @@
     }
     if (!missing && !historical && s.oplus?.raw_valid)
       configured.push(["电池电流原值", String(s.raw_current)], ["节点单位", "未标定 · 原值不换算功率"]);
+    const live = !missing && !historical;
+    const layered = live && active && !s.oplus && typeof s.limit_writable === "boolean";
+    if (live && active && !s.oplus) {
+      if (node) configured.push(["节点含义", role], ["节点原值", rawValid ?
+        `${raw} · ${scaled ? "按 " + unit + " 解读" : "不换算"}` : "—"]);
+      if (currentAvailable && Number.isSafeInteger(s.raw_current))
+        configured.push(["电池电流原值", `${s.raw_current} · 通用接口按 uA 解读，方向由守护进程判断`]);
+    }
+    const checks = {match:"一致", unavailable:"接口无可靠回读", unconfirmed:"未确认", none:"未核对"};
+    const commands = {retained:"现值更低，未抬升", sent:"写入返回成功", unchanged:"读值已一致，未重写", blocked:"前置检查未通过", failed:"写入失败", none:"本轮未下发"};
+    const comparable = currentAvailable && scaled && s.target_ma > 0 && readback === s.target_ma + " mA";
+    chargingVerdict(s, historical, missing, scaled, comparable);
+    const effects = {unknown:"证据不足", sample_only:"仅有电池侧采样", above:"采样偏高，继续观察", divergent:"连续偏高，请复核"};
+    const evidence = layered ? [
+      ["接口权限", s.limit_writable ? "检测为可写" : "未检测到可写接口"],
+      ["本轮限流命令", commands[s.limit_command] || "未知"],
+      ["限流节点核对", checks[s.limit_check] || "未知"],
+      ["实际限流效果", (comparable && s.effective_dry_run === false && effects[s.limit_effect] || "证据不足") + " · 未验证"]
+    ] : [];
     grid("diag-values", [...configured,
       [s.oplus?.native?.armed ? "策略电流目标" : s.effective_dry_run ? "计划上限" : "模块请求上限", s.oplus?.native?.armed ? ma(s.oplus.native.policy_ma) : active ? ma(s.target_ma) : "—"],
-      [historical ? "上次节点回读" : "节点回读", s.oplus?.native?.armed && s.oplus.slow_enable === 1 ? s.oplus.slow_watt + " W 档" : readback], ["限流接口", missing ? "—" : currentResults[s.limit_result]],
+      [historical ? "上次节点回读" : layered ? "决策前节点回读" : "节点回读", s.oplus?.native?.armed && s.oplus.slow_enable === 1 ? s.oplus.slow_watt + " W 档" : readback],
+      ...(layered && s.limit_result === "ok" ? [] : [["限流处理", live ? currentResults[s.limit_result] : "—"]]),
+      ...evidence,
       [missing ? "电池采样不可用" : historical ? "上次电池采样" : "电池实测", currentAvailable ? s.current_ma + " mA · " + watts + " W" : "—"]]);
     $("diag-limit-note").textContent = missing ? "采样中断，等待恢复。" : !active ? "未接电源，暂不请求电流。" :
       cap > 0 && user > cap ? `全局设置高于${channel}适配上限 ${ma(cap)}。适配上限不是实测硬件极限。` : "适配上限来自当前后端，不是实测硬件极限。";
+    if (live && active && node && !s.oplus && !scaled && rawValid)
+      $("diag-limit-note").textContent += " 此节点可能使用档位或单位未知，不能将原值当作毫安值。";
+    if (live && comparable && s.effective_dry_run === false && !s.oplus &&
+        s.limit_result === "ok" && s.limit_mismatch_samples >= 3) {
+      $("diag-limit-note").textContent += ` 连续三次采样电池实测高于请求，节点回读一致不代表限流生效。当前${channel}回读 ${readback}，电池侧 ${s.current_ma} mA。输入侧与电池侧不能直接比较，请核对节点单位和充电协议。`;
+      if ([s.device,s.model].some(v => /^NX729J$/i.test(v)))
+        $("diag-limit-note").textContent += " NX729J 的电流倍率尚未验证，不要按两者比值修改倍率。可在仅观察模式下对照未插电和充电样本。";
+    }
     const bypass = h.true_bypass ? "真旁路节点" : h.pseudo_bypass ? "模拟旁路（厂商接口）" :
       s.oplus?.native?.armed & 8 ? "原厂 PLC 请求（实验）" : s.oplus?.matched ? "原生由系统管理 · 模块不接管" : "无旁路接口";
-    const bool = value => value == null || missing ? "—" : value ? "是" : "否";
-    const executing = missing ? "—" : s.effective_dry_run ? "仅观察" : s.applied_bypass == null ? "—" : s.applied_bypass ? bypass :
+    const bool = value => value == null || !live ? "—" : value ? "是" : "否";
+    const executing = !live ? "—" : s.effective_dry_run ? "仅观察" : s.applied_bypass == null ? "—" : s.applied_bypass ? bypass :
       s.oplus?.native?.armed ? "未确认 PLC 启用" : s.want_bypass && !h.true_bypass && !h.pseudo_bypass ? "仅请求低流" : "未开启";
     grid("diag-bypass", [["识别能力", bypass], ["策略请求旁路", bool(s.want_bypass)], ["守护记录", executing],
       ["游戏旁路保持", active && s.game_grace_sec > 0 && s.applied_bypass && !historical
         ? `剩余 ${s.game_grace_sec} 秒` + (s.game_grace_duration_s ? ` / 共 ${s.game_grace_duration_s} 秒` : "") : "—"],
-      ["最近旁路命令", outcomes[s.bypass_result]], ["请求停充", bool(s.want_charge_stop)], ["停充命令已应用", bool(s.applied_stop)]]);
+      ["最近旁路命令", live ? outcomes[s.bypass_result] : "—"], ["请求停充", bool(s.want_charge_stop)],
+      ...(live && s.stop_check ? [["旁路回读核对", checks[s.bypass_check]], ["最近停充命令", outcomes[s.stop_result]],
+        ["停充回读核对", checks[s.stop_check]]] : [["停充命令记录", bool(s.applied_stop)]])]);
     const trend = active && Number.isFinite(s.slope_c_min) ? signed(s.slope_c_min.toFixed(2)) + " °C/分" : "—";
     const step = active && s.thermal_limit_ma > 0 && Number.isFinite(s.thermal_step_ma) ? signed(s.thermal_step_ma) + " mA" : "—";
     grid("diag-thermal", [["电池温度", missing ? "—" : temp(s.temp_c)], ["温度趋势", trend],
@@ -578,7 +660,7 @@
       else if (s.bypass_result === "enable_failed") stInfo = ["旁路命令失败", "warn"];
       else if (s.game_grace_sec > 0 && s.applied_bypass) stInfo = [
         (s.hal?.true_bypass ? "游戏旁路保持" : "游戏模拟旁路保持") + " · " + s.game_grace_sec + " 秒", "ok"];
-      else if (s.applied_bypass) stInfo = [s.hal?.true_bypass ? "旁路节点已开启" : "模拟旁路已请求", "ok"];
+      else if (s.applied_bypass) stInfo = [s.hal?.true_bypass ? (s.bypass_check === "match" ? "旁路节点回读一致" : "旁路已请求") : "模拟旁路已请求", "ok"];
       else if (s.hal && !s.hal.true_bypass && !s.hal.pseudo_bypass) stInfo = ["无旁路接口 · 低流策略", "warn"];
     }
     if (s.oplus?.native?.armed && s.want_bypass) stInfo = [s.applied_bypass ? "原厂 PLC 状态已回读" : "PLC 请求未确认", "warn"];
@@ -604,6 +686,23 @@
       banner.classList.remove("hidden");
       $("dry-run-banner-text").textContent =
         "守护进程状态已超过 " + ageSec + " 秒未更新，可能异常退出或挂起；请前往诊断页查看日志或重启模块。";
+    } else if (s.boot_unavailable) {
+      banner.classList.remove("hidden");
+      $("dry-run-banner-text").textContent = "无法核对本次启动标识，已暂停通用充电控制。" +
+        (s.restore_pending ? "原设置尚未确认恢复，请核对系统充电设置。" : "") + "标识可读后请重新探测。";
+    } else if (s.stop_unconfirmed || s.bypass_unconfirmed) {
+      banner.classList.remove("hidden");
+      const control = s.stop_unconfirmed ? (s.bypass_unconfirmed ? "停充和旁路" : "停充") : "旁路";
+      $("dry-run-banner-text").textContent = control + "状态未确认，策略已暂停。请核对系统充电设置后重新探测。无法回读时请重启手机。";
+    } else if (s.limit_result === "unconfirmed") {
+      banner.classList.remove("hidden");
+      $("dry-run-banner-text").textContent = "限流写入后回读未确认，策略已暂停。请核对系统设置与节点，确认安全后在非仅观察模式重新探测。";
+    } else if (s.restore_pending || s.restore_yielded) {
+      banner.classList.remove("hidden");
+      $("dry-run-banner-text").textContent = s.restore_pending ?
+        (s.running ? "原设置尚未确认恢复，已暂停策略。仅观察期间不自动重试。请先核对系统充电设置。" :
+          "守护已停止，原设置尚未确认恢复。请核对系统充电设置。") :
+        "限流节点或读数已变化，未覆盖当前值。请核对系统充电设置。如需恢复策略，请关闭仅观察后手动重新探测。";
     } else if (s.oplus?.native?.armed || s.oplus?.native?.held) {
       banner.classList.remove("hidden");
       $("dry-run-banner-text").textContent = s.oplus.native.result === 'restore_pending' ?
@@ -708,8 +807,8 @@
     var tbody = $("diag-cap-tbody");
     tbody.innerHTML = "";
     var caps = [
-      ["有线连续限流", hal.wired_curr, hal.wired_node ? hal.wired_node + " (" + hal.wired_unit + ")" : "未发现"],
-      ["无线连续限流", hal.wireless_curr, hal.wireless_node ? hal.wireless_node + " (" + hal.wireless_unit + ")" : "未发现"],
+      ["有线限流接口", hal.wired_curr, limitPath(hal.wired_node, hal.wired_unit)],
+      ["无线限流接口", hal.wireless_curr, limitPath(hal.wireless_node, hal.wireless_unit)],
       ["真旁路节点", hal.true_bypass, hal.bypass_node || "未发现"],
       ["厂商 / 伪旁路", hal.pseudo_bypass, hal.micharge_bypass ? "IMiCharge HAL + 限流" : "未发现"],
       ["独立停充开关", hal.charge_disable, hal.micharge_stop ? "IMiCharge HAL" : (hal.stop_node || "未发现")],
@@ -881,6 +980,7 @@
         $("current-rule").setAttribute("aria-label", "等待当前规则");
         $("session-status").hidden = false;
         $("session-status").textContent = "请在模块管理器中打开，确认模块已启用";
+        showVerdict("未收到守护进程状态，暂不能判断充电情况。", true);
         $("diag-reason").textContent = "暂无状态数据";
         ["diag-code","diag-values","diag-device-kv","diag-cap-tbody","diag-bypass","diag-thermal","diag-match","diag-limit-note"].forEach(function (id) { $(id).textContent = ""; });
         ["m-temp","m-pred","m-curr","m-power","m-voltage","m-target","m-wall","m-soc","m-scene"].forEach(function (id) { $(id).textContent = "—"; });

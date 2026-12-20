@@ -5,6 +5,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,19 +58,6 @@ static int read_long_file(const char *path, long *out_val) {
     if (end == buf) return -1;
     if (out_val) *out_val = v;
     return 0;
-}
-
-static int write_text_file(const char *path, const char *val) {
-    if (!path || !*path || !val) return -1;
-    int fd = open(path, O_WRONLY | O_TRUNC);
-    if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
-        fd = open(path, O_WRONLY);
-    }
-    if (fd < 0) return -1;
-    size_t len = strlen(val);
-    ssize_t wr = write(fd, val, len);
-    close(fd);
-    return (wr == (ssize_t)len) ? 0 : -1;
 }
 
 static bool is_writable_node(const char *path) {
@@ -174,35 +163,6 @@ void hal_init(cp_hal_t *hal, const char *moddir, const char *sysfs_root_override
     hal->applied_wireless_ma = -1;
     hal->last_bypass_assert_s = -1000.0;
     snprintf(hal->backend_name, sizeof(hal->backend_name), "unprobed");
-}
-
-static void record_orig_baselines(cp_hal_t *hal) {
-    long v = 0;
-    if (hal->wired_node[0]) {
-        int def_ma = (hal->wired_hw_max_ma > 0) ? hal->wired_hw_max_ma : 12000;
-        long def_raw = hal->wired_unit_ua ? ((long)def_ma * 1000L) : (long)def_ma;
-        int min_sane_ma = (def_ma / 2 > 3000) ? (def_ma / 2) : 3000;
-        long min_sane_raw = hal->wired_unit_ua ? ((long)min_sane_ma * 1000L) : (long)min_sane_ma;
-        if (read_long_file(hal->wired_node, &v) == 0 && v >= min_sane_raw) {
-            hal->orig_wired_raw = v;
-        } else {
-            hal->orig_wired_raw = def_raw;
-        }
-        hal->has_orig_wired = true;
-    }
-
-    if (hal->wireless_node[0]) {
-        int def_ma = (hal->wireless_hw_max_ma > 0) ? hal->wireless_hw_max_ma : 5000;
-        long def_raw = hal->wireless_unit_ua ? ((long)def_ma * 1000L) : (long)def_ma;
-        int min_sane_ma = (def_ma / 2 > 1500) ? (def_ma / 2) : 1500;
-        long min_sane_raw = hal->wireless_unit_ua ? ((long)min_sane_ma * 1000L) : (long)min_sane_ma;
-        if (read_long_file(hal->wireless_node, &v) == 0 && v >= min_sane_raw) {
-            hal->orig_wireless_raw = v;
-        } else {
-            hal->orig_wireless_raw = def_raw;
-        }
-        hal->has_orig_wireless = true;
-    }
 }
 
 static bool try_load_profile(cp_hal_t *hal) {
@@ -553,7 +513,14 @@ static void probe_generic_psy(cp_hal_t *hal) {
 int hal_probe(cp_hal_t *hal, const cp_config_t *cfg) {
     if (!hal || !cfg) return -1;
 
-    /* Reset probed fields while preserving identity and applied tracking */
+    /* Never transfer a pending release to a different profile or path. */
+    if (hal->op_scope == OP_NONE && hal->touched_hardware) {
+        if (!hal->switch_pending) return -1;
+        /* Pending guards forbid release. Reprobe can only reload durable records. */
+        hal->applied_stop = hal->applied_bypass = hal->touched_hardware = false;
+        hal->applied_wired_ma = hal->applied_wireless_ma = -1;
+    }
+    hal->stop_result = NULL;
     hal->bypass_result = NULL;
     hal->caps = HAL_CAP_NONE;
     hal->control_configured = false;
@@ -568,8 +535,6 @@ int hal_probe(cp_hal_t *hal, const cp_config_t *cfg) {
     hal->stop_is_input_suspend = false;
     hal->wired_hw_max_ma = 0;
     hal->wireless_hw_max_ma = 0;
-    hal->has_orig_wired = false;
-    hal->has_orig_wireless = false;
 
     /* Ignore old dev.2 same-source calibrations, overrides and generic candidates. */
     if (hal->op_scope != OP_NONE) {
@@ -626,7 +591,6 @@ int hal_probe(cp_hal_t *hal, const cp_config_t *cfg) {
         snprintf(hal->backend_name, sizeof(hal->backend_name),
                  (hal->caps != HAL_CAP_NONE) ? "override" : "override:readonly");
         hal->control_configured = hal->caps != HAL_CAP_NONE;
-        record_orig_baselines(hal);
         return 0;
     }
 
@@ -634,7 +598,6 @@ int hal_probe(cp_hal_t *hal, const cp_config_t *cfg) {
      * write permissions with nodes discovered by name alone. */
     if (try_load_profile(hal)) {
         hal->control_configured = true;
-        record_orig_baselines(hal);
         return 0;
     }
 
@@ -648,6 +611,11 @@ int hal_probe(cp_hal_t *hal, const cp_config_t *cfg) {
 
     /* Unmatched nodes remain visible for diagnostics only. */
     return 0;
+}
+
+bool hal_limit_writable(const cp_hal_t *hal, charge_src_t src) {
+    return src == CHG_SRC_WIRED ? is_writable_node(hal->wired_node) :
+           src == CHG_SRC_WIRELESS && is_writable_node(hal->wireless_node);
 }
 
 bool hal_has_writable_control(const cp_hal_t *hal) {
@@ -802,83 +770,483 @@ int hal_finish_sample(cp_hal_t *hal, sensor_snapshot_t *out) {
     return 0;
 }
 
-static int apply_bypass_state(cp_hal_t *hal, bool enable, double now_s) {
-    bool retrigger = (enable && hal->applied_bypass && hal->use_micharge_bypass &&
-                      (now_s - hal->last_bypass_assert_s) >= 90.0);
-    if (hal->applied_bypass == enable && !retrigger) return 0;
-    int rc = 0;
-    if (hal->bypass_node[0]) {
-        rc = write_text_file(hal->bypass_node, enable ? hal->bypass_on_val : hal->bypass_off_val);
-    } else if (hal->use_micharge_bypass) {
-        rc = invoke_micharge(hal, 41, enable ? 1 : 0);
-    } else {
-        return 0;
-    }
-    hal->bypass_result = enable ? (rc == 0 ? "enable_ok" : "enable_failed")
-                                : (rc == 0 ? "disable_ok" : "disable_failed");
-    if (rc == 0) {
-        hal->applied_bypass = enable;
-        hal->last_bypass_assert_s = enable ? now_s : -1000.0;
-        hal->touched_hardware = true;
-    }
-    return rc;
+/* These markers are warnings, never authority to replay a switch command. */
+static bool boot_id(const cp_hal_t *h, char *id);
+static void switch_path(const cp_hal_t *h, bool stop, char *out) {
+    snprintf(out, CP_MAX_PATH+64, "%s/runtime/switch-%s.guard", h->moddir, stop ? "stop" : "bypass");
 }
 
-static int apply_stop_state(cp_hal_t *hal, bool stop) {
-    if (hal->applied_stop == stop) return 0;
-    int rc = 0;
-    if (hal->stop_node[0]) {
-        rc = write_text_file(hal->stop_node, stop ? hal->stop_on_val : hal->stop_off_val);
-    } else if (hal->use_micharge_stop) {
-        rc = invoke_micharge(hal, 42, stop ? 1 : 0);
-    } else {
-        return 0;
-    }
-    if (rc == 0) {
-        hal->applied_stop = stop;
-        hal->touched_hardware = true;
-    }
-    return rc;
+typedef struct {
+    char magic[8], boot[37], node[CP_MAX_PATH], off[32];
+    uint64_t dev, ino;
+    uint32_t stop, check;
+} switch_guard_t;
+
+/* Detect accidental damage only. Neither record grants node access. */
+static uint32_t record_check(const void *data, size_t size) {
+    const unsigned char *bytes = data;
+    uint32_t sum = 0;
+    for (size_t i=0; i<size; ++i) sum = sum*31u + bytes[i];
+    return sum;
 }
 
-static int write_current_limit(cp_hal_t *hal, const sensor_snapshot_t *sens, int target_ma) {
-    if (target_ma <= 0 || !sens) return 0;
+#ifdef CP_LIMIT_TEST
+extern ssize_t record_write(int fd, const void *data, size_t size);
+#else
+#define record_write write
+#endif
+
+static bool save_record(const char *path, const void *data, size_t size) {
+    char tmp[CP_MAX_PATH+80];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    bool ok = record_write(fd, data, size) == (ssize_t)size && !fsync(fd);
+    if (close(fd) || !ok || rename(tmp, path)) { unlink(tmp); return false; }
+    return true;
+}
+
+static bool mark_switch(cp_hal_t *h, bool stop) {
+    switch_guard_t g = {.magic="CPSW1", .stop=stop};
+    if (!boot_id(h, g.boot)) { h->boot_unavailable = true; return false; }
+    const char *node = stop ? h->stop_node : h->bypass_node;
+    if (*node) {
+        struct stat st;
+        if (stat(node, &st) || !S_ISREG(st.st_mode)) return false;
+        limit_origin_t *id = stop ? &h->stop_identity : &h->bypass_identity;
+        *id = (limit_origin_t){.dev=st.st_dev, .ino=st.st_ino};
+        g.dev = st.st_dev;
+        g.ino = st.st_ino;
+        snprintf(g.node, sizeof(g.node), "%s", node);
+        snprintf(g.off, sizeof(g.off), "%s", stop ? h->stop_off_val : h->bypass_off_val);
+    }
+    g.check = record_check(&g, offsetof(switch_guard_t, check));
+    char path[CP_MAX_PATH+64];
+    switch_path(h, stop, path);
+    return save_record(path, &g, sizeof(g));
+}
+
+static void clear_switch(cp_hal_t *h, bool stop) {
+    char path[CP_MAX_PATH+64];
+    switch_path(h, stop, path);
+    if (unlink(path) && errno != ENOENT) {
+        h->switch_pending |= stop ? 1u : 2u;
+        h->restore_pending = false;
+    }
+}
+
+static bool switch_unresolved(const cp_hal_t *h, bool stop) {
+    char path[CP_MAX_PATH+64], boot[37];
+    switch_path(h, stop, path);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno != ENOENT;
+    struct stat st;
+    switch_guard_t g;
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+              !(st.st_mode & 0077) && st.st_size == sizeof(g) && read(fd, &g, sizeof(g)) == sizeof(g);
+    close(fd);
+    if (!ok || g.check != record_check(&g, offsetof(switch_guard_t, check)) || memcmp(g.magic, "CPSW1\0\0", 8) ||
+        g.stop != (unsigned)stop || !boot_id(h, boot)) return true;
+    if (memcmp(boot, g.boot, sizeof(boot))) return unlink(path) != 0;
+
+    /* Binder commands have no trustworthy readback. A different profile,
+     * replacement inode or changed polarity also cannot confirm release. */
+    const char *node = stop ? h->stop_node : h->bypass_node;
+    const char *off = stop ? h->stop_off_val : h->bypass_off_val;
+    const char *on = stop ? h->stop_on_val : h->bypass_on_val;
+    if (!hal_has_writable_control(h) || !*node || !*off || !strcmp(on, off) ||
+        strncmp(node, g.node, sizeof(g.node)) || strncmp(off, g.off, sizeof(g.off))) return true;
+    fd = open(node, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return true;
+    char value[64];
+    ssize_t n = -1;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_dev == g.dev && st.st_ino == g.ino)
+        n = read(fd, value, sizeof(value)-1);
+    close(fd);
+    if (n <= 0 || n == sizeof(value)-1 || memchr(value, 0, n)) return true;
+    value[n] = 0;
+    trim_str(value);
+    return strcmp(value, off) || unlink(path);
+}
+
+#ifdef CP_LIMIT_TEST
+extern void limit_test_point(int phase);
+#else
+#define limit_test_point(phase) ((void)0)
+#endif
+
+static bool same_node(const limit_origin_t *origin, const struct stat *st) {
+    return origin->dev == st->st_dev && origin->ino == st->st_ino;
+}
+
+static int read_control(const char *path, struct stat *st, char buf[64]) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    ssize_t n = -1;
+    if (!fstat(fd, st) && S_ISREG(st->st_mode)) n = read(fd, buf, 63);
+    close(fd);
+    if (n <= 0 || n == 63 || memchr(buf, 0, n)) return -1;
+    buf[n] = 0;
+    trim_str(buf);
+    return *buf ? 0 : -1;
+}
+
+static int read_limit(const char *path, struct stat *st, long *value) {
     char buf[64];
-
-    if (sens->src == CHG_SRC_WIRED && hal->wired_node[0]) {
-        long raw = hal->wired_unit_ua ? ((long)target_ma * 1000L) : (long)target_ma;
-        /* Skip redundant write if hardware readback already matches our setpoint; re-assert on OEM drift */
-        if (hal->applied_wired_ma == target_ma && sens->wired_readback == raw) {
-            return 0;
-        }
-        snprintf(buf, sizeof(buf), "%ld", raw);
-        if (write_text_file(hal->wired_node, buf) == 0) {
-            hal->applied_wired_ma = target_ma;
-            hal->touched_hardware = true;
-            return 0;
-        }
-        return -1;
-    }
-
-    if (sens->src == CHG_SRC_WIRELESS && hal->wireless_node[0]) {
-        long raw = hal->wireless_unit_ua ? ((long)target_ma * 1000L) : (long)target_ma;
-        if (hal->applied_wireless_ma == target_ma && sens->wireless_readback == raw) {
-            return 0;
-        }
-        snprintf(buf, sizeof(buf), "%ld", raw);
-        if (write_text_file(hal->wireless_node, buf) == 0) {
-            hal->applied_wireless_ma = target_ma;
-            hal->touched_hardware = true;
-            return 0;
-        }
-        return -1;
-    }
-
+    if (read_control(path, st, buf)) return -1;
+    char *end;
+    errno = 0;
+    long v = strtol(buf, &end, 10);
+    if (errno || end == buf || *end || v < 0) return -1;
+    *value = v;
     return 0;
 }
 
-static int apply_current_limit(cp_hal_t *hal, const sensor_snapshot_t *sens, int target_ma) {
-    int rc = write_current_limit(hal, sens, target_ma);
+/* Check the writer before any change. Only mock files need truncation. */
+static int store_control(const char *path, const limit_origin_t *id, const char *value, bool mock) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    size_t len = strlen(value);
+    bool ok = len && !fstat(fd, &st) && S_ISREG(st.st_mode) && same_node(id, &st) &&
+              (st.st_mode & 0222) && (!mock || !ftruncate(fd, 0)) && write(fd, value, len) == (ssize_t)len;
+    return close(fd) == 0 && ok ? 0 : -1;
+}
+
+/* A successful store may precede the driver update. Only wait on the old
+ * value or a missing sample, never rewrite or outwait another writer. */
+static bool confirm_control(const char *path, const limit_origin_t *id, const char *want, const char *old) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (attempt) usleep(20000);
+        limit_test_point(4 + attempt);
+        struct stat st;
+        char value[64];
+        if (read_control(path, &st, value)) continue;
+        if (!same_node(id, &st)) return false;
+        if (!strcmp(value, want)) return true;
+        if (strcmp(value, old)) return false;
+    }
+    return false;
+}
+
+static int apply_switch(cp_hal_t *h, bool stop, bool enable, double now_s) {
+    bool *applied = stop ? &h->applied_stop : &h->applied_bypass;
+    const char **result = stop ? &h->stop_result : &h->bypass_result;
+    const char *path = stop ? h->stop_node : h->bypass_node;
+    const char *on = stop ? h->stop_on_val : h->bypass_on_val;
+    const char *off = stop ? h->stop_off_val : h->bypass_off_val;
+    limit_origin_t *id = stop ? &h->stop_identity : &h->bypass_identity;
+    bool binder = stop ? h->use_micharge_stop : h->use_micharge_bypass;
+    bool retrigger = !stop && enable && *applied && binder && now_s - h->last_bypass_assert_s >= 90.0;
+    if (!*path && !binder) return 0;
+    if (*applied == enable && !retrigger) {
+        if (!enable || !*path || confirm_control(path, id, on, off)) return 0;
+        goto uncertain;
+    }
+    *result = enable ? "enable_failed" : "disable_failed";
+    if (enable && !retrigger && !mark_switch(h, stop)) return -1;
+    if (*path) {
+        struct stat st;
+        char before[64];
+        if (stat(path, &st) || !S_ISREG(st.st_mode)) return -1;
+        /* An existing system stop/bypass is not ours to undo. Only transition
+         * from the known opposite value on the originally marked node. */
+        if (!*on || !*off || !strcmp(on, off) || read_control(path, &st, before) ||
+            !same_node(id, &st) || strcmp(before, enable ? off : on)) {
+            *result = "blocked";
+            goto uncertain;
+        }
+        const char *value = enable ? on : off;
+        if (store_control(path, id, value, h->sysfs_root[0])) return -1;
+        *result = enable ? "enable_ok" : "disable_ok";
+        if (!confirm_control(path, id, value, enable ? off : on)) goto uncertain;
+    } else {
+        if (invoke_micharge(h, stop ? 42 : 41, enable ? 1 : 0)) return -1;
+        *result = enable ? "enable_ok" : "disable_ok";
+    }
+    *applied = enable;
+    if (!stop) h->last_bypass_assert_s = enable ? now_s : -1000.0;
+    h->touched_hardware = true;
+    if (!enable) clear_switch(h, stop);
+    return h->switch_pending ? -1 : 0;
+uncertain:
+    h->switch_pending |= stop ? 1u : 2u;
+    h->restore_pending = false; /* guard takes precedence over automatic retries */
+    return -1;
+}
+
+static int apply_bypass_state(cp_hal_t *h, bool enable, double now_s) {
+    return apply_switch(h, false, enable, now_s);
+}
+
+static int apply_stop_state(cp_hal_t *h, bool stop) {
+    return apply_switch(h, true, stop, 0);
+}
+
+static int store_limit(const char *path, const limit_origin_t *id, long raw, bool mock) {
+    char buf[48];
+    snprintf(buf, sizeof(buf), "%ld", raw);
+    return store_control(path, id, buf, mock);
+}
+
+static bool confirm_limit(const char *path, const limit_origin_t *id, long raw, long initial) {
+    char want[48], old[48];
+    snprintf(want, sizeof(want), "%ld", raw);
+    snprintf(old, sizeof(old), "%ld", initial);
+    return confirm_control(path, id, want, old);
+}
+
+/* Private, same-boot records. Never use a path from disk as a write target. */
+typedef struct {
+    char magic[8], boot[37], path[CP_MAX_PATH];
+    uint64_t dev, ino;
+    int64_t baseline;
+    int32_t target_ma, scale;
+    uint32_t check;
+} limit_record_t;
+
+static void lease_path(const cp_hal_t *h, bool wired, char *out) {
+    snprintf(out, CP_MAX_PATH + 64, "%s/runtime/limit-%s.lease", h->moddir,
+             wired ? "wired" : "wireless");
+}
+
+static bool boot_id(const cp_hal_t *h, char *id) {
+    char path[CP_MAX_PATH + 64], buf[64];
+    snprintf(path, sizeof(path), "%s/proc/sys/kernel/random/boot_id", h->sysfs_root);
+    if (cp_read_node_line(path, buf, sizeof(buf))) return false;
+    trim_str(buf);
+    if (strlen(buf) != 36) return false;
+    for (int i = 0; i < 36; ++i) {
+        bool separator = i == 8 || i == 13 || i == 18 || i == 23;
+        if (separator ? buf[i] != '-' : !isxdigit((unsigned char)buf[i])) return false;
+        buf[i] = (char)tolower((unsigned char)buf[i]);
+    }
+    memcpy(id, buf, 37);
+    return true;
+}
+
+/* A staged request is never proof of ownership. Keep the last acknowledged
+ * limit until the new store is confirmed, then commit by atomic rename. */
+static void stage_path(const cp_hal_t *h, bool wired, char *out) {
+    lease_path(h, wired, out);
+    strcat(out, ".pending");
+}
+
+static bool stage_limit(cp_hal_t *h, bool wired, const limit_origin_t *origin, int target) {
+    limit_record_t r = {.magic="CPLIM1", .dev=origin->dev, .ino=origin->ino,
+                        .baseline=origin->raw, .target_ma=target,
+                        .scale=(wired ? h->wired_unit_ua : h->wireless_unit_ua) ? 1000 : 1};
+    if (!boot_id(h, r.boot)) { h->boot_unavailable = true; return false; }
+    snprintf(r.path, sizeof(r.path), "%s", wired ? h->wired_node : h->wireless_node);
+    r.check = record_check(&r, offsetof(limit_record_t, check));
+    char path[CP_MAX_PATH+64];
+    stage_path(h, wired, path);
+    return save_record(path, &r, sizeof(r));
+}
+
+static bool forget_limit(const cp_hal_t *h, bool wired) {
+    char path[CP_MAX_PATH+64];
+    lease_path(h, wired, path);
+    return !unlink(path) || errno == ENOENT;
+}
+
+static bool clear_stage(const cp_hal_t *h, bool wired) {
+    char path[CP_MAX_PATH+64];
+    stage_path(h, wired, path);
+    return !unlink(path) || errno == ENOENT;
+}
+
+void hal_acknowledge_yield(cp_hal_t *h) {
+    if (h->op_scope != OP_NONE || !h->restore_yielded || h->restore_pending ||
+        h->lease_blocked || h->switch_pending) return;
+    if (clear_stage(h, true) && clear_stage(h, false)) h->restore_yielded = h->limit_unconfirmed = false;
+}
+
+enum record_state { RECORD_MISSING, RECORD_VALID, RECORD_INVALID };
+
+static enum record_state read_record(const char *path, limit_record_t *r) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT ? RECORD_MISSING : RECORD_INVALID;
+    struct stat st;
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+              !(st.st_mode & 0077) && st.st_size == sizeof(*r) && read(fd, r, sizeof(*r)) == sizeof(*r);
+    close(fd);
+    if (!ok || r->check != record_check(r, offsetof(limit_record_t, check)) ||
+        memcmp(r->magic, "CPLIM1\0", 8)) return RECORD_INVALID;
+    return RECORD_VALID;
+}
+
+static bool record_matches(const cp_hal_t *h, bool wired, const char *path, int target) {
+    limit_record_t r;
+    enum record_state state = read_record(path, &r);
+    if (target < 0) return state == RECORD_MISSING;
+    if (state != RECORD_VALID) return false;
+    char boot[37];
+    const limit_origin_t *id = wired ? &h->wired_origin : &h->wireless_origin;
+    const char *node = wired ? h->wired_node : h->wireless_node;
+    int scale = (wired ? h->wired_unit_ua : h->wireless_unit_ua) ? 1000 : 1;
+    return boot_id(h, boot) && !memcmp(r.boot, boot, sizeof(boot)) &&
+           !strncmp(r.path, node, sizeof(r.path)) && r.scale == scale && r.target_ma == target &&
+           r.dev == id->dev && r.ino == id->ino && r.baseline == id->raw;
+}
+
+/* Never replace a live warning or use a different lease as restore authority. */
+static bool journal_matches(const cp_hal_t *h, bool wired) {
+    char path[CP_MAX_PATH+64];
+    struct stat st;
+    stage_path(h, wired, path);
+    if (!lstat(path, &st) || errno != ENOENT) return false;
+    lease_path(h, wired, path);
+    return record_matches(h, wired, path, wired ? h->applied_wired_ma : h->applied_wireless_ma);
+}
+
+/* Check the warning first. Only an absent or expired warning permits loading a lease. */
+static bool load_limit(cp_hal_t *h, bool wired, bool *pending) {
+    bool stage = pending != NULL;
+    char path[CP_MAX_PATH+64], boot[37];
+    if (stage) stage_path(h, wired, path);
+    else lease_path(h, wired, path);
+    limit_record_t r;
+    enum record_state state = read_record(path, &r);
+    if (state == RECORD_MISSING) return true;
+    if (state != RECORD_VALID || !boot_id(h, boot)) return false;
+    if (memcmp(r.boot, boot, sizeof(boot))) {
+        /* A reboot invalidates the old node identity. Do not replay it. */
+        return stage ? clear_stage(h, wired) : forget_limit(h, wired);
+    }
+    if (stage) {
+        /* A delayed store can still read as the old target. A pending record
+         * invalidates any earlier lease, even if that target still matches. */
+        *pending = true;
+        h->restore_yielded = true;
+        return forget_limit(h, wired);
+    }
+    const char *node = wired ? h->wired_node : h->wireless_node;
+    int scale = (wired ? h->wired_unit_ua : h->wireless_unit_ua) ? 1000 : 1;
+    if (!hal_has_writable_control(h) || !*node || strncmp(node, r.path, sizeof(r.path)) ||
+        r.scale != scale || r.baseline <= 0 || r.baseline > LONG_MAX ||
+        r.target_ma <= 0 || r.target_ma > 25000) return false;
+    limit_origin_t *origin = wired ? &h->wired_origin : &h->wireless_origin;
+    *origin = (limit_origin_t){.dev=r.dev, .ino=r.ino, .raw=r.baseline};
+    if (wired) h->applied_wired_ma = r.target_ma;
+    else h->applied_wireless_ma = r.target_ma;
+    h->restore_pending = h->touched_hardware = true;
+    return true;
+}
+
+void hal_load_limits(cp_hal_t *h) {
+    if (h->op_scope != OP_NONE) return;
+    char boot[37];
+    h->boot_unavailable = hal_has_writable_control(h) && !boot_id(h, boot);
+    h->switch_pending = (switch_unresolved(h, true) ? 1u : 0u) |
+                        (switch_unresolved(h, false) ? 2u : 0u);
+    if (h->switch_pending) return;
+    h->lease_blocked = false;
+    for (int i = 0; i < 2; ++i) {
+        bool wired = i == 0;
+        bool pending = false;
+        if (!load_limit(h, wired, &pending) || (!pending && !load_limit(h, wired, NULL)))
+            h->lease_blocked = true;
+    }
+}
+
+/* Two names for a single control cannot own separate baselines or units. */
+static bool shared_limit_node(const cp_hal_t *h, bool wired, const struct stat *st) {
+    const char *other = wired ? h->wireless_node : h->wired_node;
+    struct stat peer;
+    return *other && !stat(other, &peer) && peer.st_dev == st->st_dev && peer.st_ino == st->st_ino;
+}
+
+static int write_current_limit(cp_hal_t *hal, const sensor_snapshot_t *sens, int target_ma, bool reduce_only) {
+    if (target_ma <= 0 || !sens || sens->src == CHG_SRC_NONE) return 0;
+    bool wired = sens->src == CHG_SRC_WIRED;
+    const char *path = wired ? hal->wired_node : hal->wireless_node;
+    if (!*path) return 0;
+    int *applied = wired ? &hal->applied_wired_ma : &hal->applied_wireless_ma;
+    limit_origin_t *origin = wired ? &hal->wired_origin : &hal->wireless_origin;
+    hal->limit_command = "blocked";
+    if (target_ma > 25000) return -1;
+    struct stat st;
+    long initial;
+    long scale = (wired ? hal->wired_unit_ua : hal->wireless_unit_ua) ? 1000 : 1;
+    long raw = target_ma * scale;
+    if (read_limit(path, &st, &initial)) return -1;
+    if (shared_limit_node(hal, wired, &st)) {
+        hal->lease_blocked = true;
+        return -1;
+    }
+    if (*applied < 0) {
+        if (initial == 0) return -1;
+        *origin = (limit_origin_t){.dev=st.st_dev, .ino=st.st_ino, .raw=initial};
+    } else if (!same_node(origin, &st) || initial != *applied * scale) {
+        hal->restore_yielded = true;
+        *applied = -1;
+        if (!forget_limit(hal, wired)) hal->lease_blocked = true;
+        return -1;
+    }
+    if (reduce_only && initial < raw) {
+        hal->limit_command = "retained";
+        return 0;
+    }
+    if (initial == raw) {
+        hal->limit_command = "unchanged";
+        hal->limit_confirmed = true;
+        return 0;
+    }
+
+    char path_record[CP_MAX_PATH+64], stage[CP_MAX_PATH+64];
+    lease_path(hal, wired, path_record);
+    stage_path(hal, wired, stage);
+    if (!journal_matches(hal, wired)) {
+        hal->lease_blocked = true;
+        return -1;
+    }
+    if (!stage_limit(hal, wired, origin, target_ma)) return -1;
+    limit_test_point(1);
+    if (!record_matches(hal, wired, stage, target_ma)) {
+        hal->lease_blocked = true;
+        return -1;
+    }
+    /* The journal write may have taken time. Recheck ownership before storing. */
+    long check;
+    bool readable = !read_limit(path, &st, &check);
+    if (readable && (!same_node(origin, &st) || check != initial)) {
+        /* Leave the warning intact: a later match cannot undo observed takeover. */
+        hal->restore_yielded = true;
+        *applied = -1;
+        if (!forget_limit(hal, wired)) hal->lease_blocked = true;
+        return -1;
+    }
+    if (readable) hal->limit_command = "failed";
+    if (!readable || store_limit(path, origin, raw, hal->sysfs_root[0] != 0)) {
+        if (unlink(stage)) hal->lease_blocked = true;
+        return -1;
+    }
+    limit_test_point(2);
+    hal->limit_command = "sent";
+    if (!confirm_limit(path, origin, raw, initial)) {
+        /* Neither the staged request nor the prior target can authorize a restore. */
+        hal->limit_unconfirmed = hal->restore_yielded = true;
+        *applied = -1;
+        if (!forget_limit(hal, wired)) hal->lease_blocked = true;
+        return -1;
+    }
+    hal->limit_confirmed = true;
+    *applied = target_ma;
+    hal->touched_hardware = true;
+    if (!record_matches(hal, wired, stage, target_ma) || rename(stage, path_record)) {
+        *applied = -1;
+        forget_limit(hal, wired);
+        hal->lease_blocked = true;
+        return -1;
+    }
+    limit_test_point(3);
+    return 0;
+}
+
+static int apply_current_limit(cp_hal_t *hal, const sensor_snapshot_t *sens, int target_ma, bool reduce_only) {
+    int rc = write_current_limit(hal, sens, target_ma, reduce_only);
     hal->limit_write_failed = rc != 0;
     return rc;
 }
@@ -888,12 +1256,14 @@ int hal_apply_decision(cp_hal_t *hal, const cp_config_t *cfg, const sensor_snaps
     (void)cfg;
     if (!hal || !sens || !dec) return -1;
     hal->limit_write_failed = false;
+    hal->limit_confirmed = false;
+    hal->limit_command = NULL;
     if (hal->op_scope!=OP_NONE) {
         if (hal->op_scope==OP_PJX_15_6118 && !effective_dry_run)
             op_control_apply(hal,cfg,sens,dec);
         return 0;
     }
-    if (effective_dry_run || !hal_has_writable_control(hal)) return 0;
+    if (effective_dry_run || hal->boot_unavailable || hal->switch_pending || !hal_has_writable_control(hal)) return 0;
 
     if (sens->src == CHG_SRC_NONE || dec->state == ARB_UNPLUGGED) {
         /* Retry a failed release on subsequent disconnected samples. */
@@ -901,43 +1271,102 @@ int hal_apply_decision(cp_hal_t *hal, const cp_config_t *cfg, const sensor_snaps
         return 0;
     }
 
+    if (hal->restore_pending || hal->restore_yielded || hal->lease_blocked) return -1;
     int rc = 0;
 
-    /* 1. Manage stop / resume first so turning off stop does not race with current limit */
-    if (dec->want_charge_stop) {
-        if (hal->applied_bypass) apply_bypass_state(hal, false, now_s);
-        if (dec->target_ma > 0) apply_current_limit(hal, sens, dec->target_ma);
-        rc |= apply_stop_state(hal, true);
+    /* Tighten first: an uncertain bypass release must not skip thermal
+     * protection, and a protective floor must never lift a tighter cap. */
+    bool hard = dec->state == ARB_HARD_CUTOFF;
+    if (hard || dec->want_charge_stop) {
+        if (dec->target_ma > 0) rc |= apply_current_limit(hal, sens, dec->target_ma, true);
+        if (hal->boot_unavailable) return -1;
+        if (hal->applied_bypass) rc |= apply_bypass_state(hal, false, now_s);
+        if (hal->switch_pending) return -1;
+        if (dec->want_charge_stop) rc |= apply_stop_state(hal, true);
         return rc;
     }
     if (hal->applied_stop) {
-        rc |= apply_stop_state(hal, false);
+        if (hal->applied_bypass && apply_bypass_state(hal, false, now_s)) return -1;
+        if (apply_stop_state(hal, false)) return -1;
     }
 
     /* 2. Manage bypass state */
     if (dec->want_bypass && sens->src == CHG_SRC_WIRED) {
         rc |= apply_bypass_state(hal, true, now_s);
+        if (hal->boot_unavailable || hal->switch_pending) return -1;
         /* For pseudo-bypass (or protective ceiling), also enforce bypass current limit */
         if (dec->target_ma > 0) {
-            rc |= apply_current_limit(hal, sens, dec->target_ma);
+            rc |= apply_current_limit(hal, sens, dec->target_ma, false);
         }
         return rc;
     }
     if (hal->applied_bypass && apply_bypass_state(hal, false, now_s) != 0) {
+        if (hal->switch_pending) return -1;
         /* Do not raise the wired limit until the bypass release succeeds.
          * Still apply a lower cap or an independent wireless limit. */
-        int limit = dec->target_ma;
-        if (sens->src == CHG_SRC_WIRED && hal->applied_wired_ma > 0 && limit > hal->applied_wired_ma)
-            limit = hal->applied_wired_ma;
-        if (limit > 0) apply_current_limit(hal, sens, limit);
+        if (dec->target_ma > 0)
+            apply_current_limit(hal, sens, dec->target_ma, sens->src == CHG_SRC_WIRED);
         return -1;
     }
 
     /* 3. Apply wired/wireless current limit */
     if (dec->target_ma > 0) {
-        rc |= apply_current_limit(hal, sens, dec->target_ma);
+        rc |= apply_current_limit(hal, sens, dec->target_ma, false);
     }
     return rc;
+}
+
+static void release_limit(cp_hal_t *hal, bool wired) {
+    int *applied = wired ? &hal->applied_wired_ma : &hal->applied_wireless_ma;
+    if (*applied < 0) return;
+    if (!journal_matches(hal, wired)) {
+        hal->lease_blocked = true;
+        return;
+    }
+    const char *path = wired ? hal->wired_node : hal->wireless_node;
+    const limit_origin_t *origin = wired ? &hal->wired_origin : &hal->wireless_origin;
+    long expected = (long)*applied * ((wired ? hal->wired_unit_ua : hal->wireless_unit_ua) ? 1000 : 1);
+    struct stat st;
+    long current;
+    if (read_limit(path, &st, &current)) return;
+    if (shared_limit_node(hal, wired, &st)) {
+        hal->lease_blocked = true;
+        return;
+    }
+    bool yielded = !same_node(origin, &st) || (current != expected && current != origin->raw);
+    if (yielded) {
+        /* A different writer or a replaced node wins. Never replay our old baseline. */
+        hal->restore_yielded = true;
+    } else if (current != origin->raw) {
+        /* Withdraw restore authority before the store, not after its readback.
+         * A crash in the confirmation window must leave only a warning. */
+        char lease[CP_MAX_PATH+64], stage[CP_MAX_PATH+64];
+        lease_path(hal, wired, lease);
+        stage_path(hal, wired, stage);
+        if (rename(lease, stage)) return;
+        limit_test_point(8);
+        if (!record_matches(hal, wired, stage, *applied)) {
+            hal->lease_blocked = true;
+            return;
+        }
+        bool readable = !read_limit(path, &st, &current);
+        if (readable && (!same_node(origin, &st) || current != expected)) {
+            *applied = -1;
+            hal->restore_yielded = true;
+            return;
+        }
+        if (!readable || store_limit(path, origin, origin->raw, hal->sysfs_root[0] != 0)) {
+            if (rename(stage, lease)) hal->lease_blocked = true;
+            return;
+        }
+        if (!confirm_limit(path, origin, origin->raw, current)) {
+            hal->limit_unconfirmed = hal->restore_yielded = true;
+            *applied = -1;
+            return;
+        }
+    }
+    *applied = -1;
+    if ((!yielded && !clear_stage(hal, wired)) || !forget_limit(hal, wired)) hal->lease_blocked = true;
 }
 
 void hal_restore_defaults(cp_hal_t *hal, bool effective_dry_run) {
@@ -945,27 +1374,16 @@ void hal_restore_defaults(cp_hal_t *hal, bool effective_dry_run) {
         if (!effective_dry_run) op_control_release(hal);
         return;
     }
-    if (effective_dry_run || !hal_has_writable_control(hal)) return;
+    if (!hal || effective_dry_run || hal->switch_pending || !hal_has_writable_control(hal)) return;
     if (!hal->touched_hardware && !hal->applied_bypass && !hal->applied_stop) return;
 
-    if (hal->applied_bypass) {
-        apply_bypass_state(hal, false, 0.0);
-    }
-    if (hal->applied_stop) {
-        apply_stop_state(hal, false);
-    }
-
-    char buf[64];
-    if (hal->wired_node[0] && hal->has_orig_wired && hal->applied_wired_ma >= 0) {
-        snprintf(buf, sizeof(buf), "%ld", hal->orig_wired_raw);
-        write_text_file(hal->wired_node, buf);
-        hal->applied_wired_ma = -1;
-    }
-    if (hal->wireless_node[0] && hal->has_orig_wireless && hal->applied_wireless_ma >= 0) {
-        snprintf(buf, sizeof(buf), "%ld", hal->orig_wireless_raw);
-        write_text_file(hal->wireless_node, buf);
-        hal->applied_wireless_ma = -1;
-    }
-
-    hal->touched_hardware = false;
+    if (hal->applied_bypass) apply_bypass_state(hal, false, 0.0);
+    if (hal->switch_pending) return;
+    if (!hal->applied_bypass && hal->applied_stop) apply_stop_state(hal, false);
+    if (hal->switch_pending) return;
+    if (!hal->applied_bypass && !hal->applied_stop) release_limit(hal, true);
+    if (!hal->applied_stop) release_limit(hal, false);
+    hal->restore_pending = hal->applied_bypass || hal->applied_stop ||
+                           hal->applied_wired_ma >= 0 || hal->applied_wireless_ma >= 0;
+    hal->touched_hardware = hal->restore_pending;
 }

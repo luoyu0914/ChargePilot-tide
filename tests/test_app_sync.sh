@@ -121,6 +121,10 @@ done
 # Exercise migration without an installer or changes under /data/adb.
 sed "s@^OLD_MOD=.*@OLD_MOD='$d/old'@" "$root/module/customize.sh" > "$d/customize.sh"
 install_fixture() (
+  cp() {
+    if [ "$1" = -f ] && [ "$2" = "$d/old/${fail_copy:-}" ]; then return 1; fi
+    command cp "$@"
+  }
   MODPATH=$d/new
   mkdir -p "$MODPATH"
   cp "$root/module/module.prop" "$root/module/config.conf" "$MODPATH/"
@@ -133,11 +137,19 @@ grep -qx 'PRED_HORIZON_S=90' "$d/new/config.conf" || fail 'wrong default horizon
 mv "$d/new" "$d/old"
 printf 'PRED_HORIZON_S=120\nWALL_IDLE=450\n' > "$d/old/config.conf"
 cp "$cache" "$d/old/runtime/cloud-apps.tsv"; cp "$mod/app-rules.conf" "$d/old/"
+echo com.example.game > "$d/old/games.list"
 echo obsolete > "$d/old/runtime/service.pid"
 install_fixture; [ -f "$d/new/runtime/fresh-app-defaults" ] || fail 'lost fresh defaults'
 cmp "$d/old/config.conf" "$d/new/config.conf" || fail 'overwrote existing horizon'
+cmp "$d/old/games.list" "$d/new/games.list"
 cmp "$cache" "$d/new/runtime/cloud-apps.tsv"; cmp "$mod/app-rules.conf" "$d/new/app-rules.conf"
 [ ! -e "$d/new/runtime/service.pid" ] || fail 'copied transient state'
 rm -rf "$d/new"; rm "$d/old/runtime/fresh-app-defaults"; install_fixture
 [ ! -e "$d/new/runtime/fresh-app-defaults" ] || fail 'legacy upgrade mistaken for clean install'
+for fail_copy in config.conf games.list app-rules.conf runtime/cloud-apps.tsv; do
+  rm -rf "$d/new"
+  if install_fixture > "$d/migration.log" 2>&1; then fail "ignored failed $fail_copy copy"; fi
+  grep -Fq "Failed to preserve $fail_copy" "$d/migration.log" || fail "wrong abort reason: $fail_copy"
+done
+echo 'PASS: installer aborts on user data migration failures'
 echo 'PASS: app-sync import, retention, ABX (when available), supervisor lifecycle, and upgrades'

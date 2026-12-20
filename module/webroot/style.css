@@ -203,7 +203,10 @@ input[type=range] { display:block; cursor:pointer; width:100%; height:32px; marg
 .kv-item { display:flex; padding:11px 0; justify-content:space-between; align-items:baseline; gap:12px; font-size:13px; font-weight:560 }
 .kv-item+.kv-item { border-top:1px solid var(--border) }
 .kv-k { color:var(--muted); font-weight:430; flex:none; max-width:48% }
-.kv-v { text-align:right }
+.kv-v { text-align:right; overflow-wrap:anywhere }
+#diag-verdict { background:var(--soft); color:var(--ink); border-radius:12px; padding:12px; line-height:1.55; font-size:14px; font-weight:600; overflow-wrap:anywhere }
+#diag-verdict.warn { color:var(--warn); background:var(--warning-bg) }
+#compat-report-privacy { overflow-wrap:anywhere }
 .runtime { padding-bottom:10px }
 #diag-reason { background:var(--soft); padding:9px 12px; border-radius:10px; margin:12px 0 4px }
 .diag-events { max-height:320px; overflow:auto; list-style:none; margin:10px 0; padding:0; font-size:13px }

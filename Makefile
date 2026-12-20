@@ -1,4 +1,4 @@
-VERSION ?= 1.3.0
+VERSION ?= 1.4.0
 ZIP_OUT := ChargePilot-tide_v$(VERSION).zip
 
 CORE_SRCS := src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/oplus.c src/op_control.c src/op_enum.c src/scene.c src/telemetry.c src/app_policy.c src/app_activity.c
@@ -68,11 +68,12 @@ lint:
 test: lint
 	@mkdir -p "$(BUILD_EXEC_DIR)"
 	$(HOST_CC) $(HOST_CFLAGS) src/predictor.c tests/test_predictor.c -lm -o "$(BUILD_EXEC_DIR)/test_predictor"
-	$(HOST_CC) $(HOST_CFLAGS) src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/oplus.c src/op_control.c src/op_enum.c src/scene.c tests/test_engine.c -lm -o "$(BUILD_EXEC_DIR)/test_engine"
+	$(HOST_CC) $(HOST_CFLAGS) -DCP_LIMIT_TEST src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/oplus.c src/op_control.c src/op_enum.c src/scene.c tests/test_engine.c -lm -o "$(BUILD_EXEC_DIR)/test_engine"
 	$(HOST_CC) $(HOST_CFLAGS) $(ALL_SRCS) -lm -o "$(BUILD_EXEC_DIR)/charged_host"
 	"$(BUILD_EXEC_DIR)/test_predictor" "$(FIXTURE_CSV)"
 	TMPDIR="$(BUILD_EXEC_DIR)" "$(BUILD_EXEC_DIR)/test_engine"
 	TMPDIR="$(BUILD_EXEC_DIR)" sh tests/mock_loop_test.sh "$(BUILD_EXEC_DIR)/charged_host"
+	python3 tests/test_switch_guard.py "$(BUILD_EXEC_DIR)/charged_host"
 	python3 tests/test_oplus.py "$(BUILD_EXEC_DIR)/charged_host"
 	$(HOST_CC) $(HOST_CFLAGS) -DOP_TEST_DRIVER src/op_control.c src/op_enum.c src/config.c src/engine.c src/predictor.c tests/test_op_control.c -lm -o "$(BUILD_EXEC_DIR)/test_op_control"
 	python3 tests/test_op_control.py "$(BUILD_EXEC_DIR)/charged_host" "$(BUILD_EXEC_DIR)/test_op_control"

@@ -8,6 +8,7 @@ SCRIPT_DIR=$(cd "$(dirname "$0")/.." && pwd)
 WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/cp_loop_XXXXXX")
 cleanup() {
   if [ -n "${DPID:-}" ] && kill -0 "$DPID" 2>/dev/null; then
+    kill -CONT "$DPID" 2>/dev/null || true
     kill -TERM "$DPID" 2>/dev/null || true
     wait "$DPID" 2>/dev/null || true
   fi
@@ -18,6 +19,8 @@ trap cleanup EXIT
 MODDIR="$WORKDIR/mod"
 SYSROOT="$WORKDIR/sysfs"
 
+mkdir -p "$SYSROOT/proc/sys/kernel/random"
+printf '%s\n' 00000000-0000-0000-0000-000000000001 > "$SYSROOT/proc/sys/kernel/random/boot_id"
 mkdir -p "$MODDIR/profiles" "$MODDIR/runtime"
 mkdir -p "$SYSROOT/sys/class/power_supply/battery"
 mkdir -p "$SYSROOT/sys/class/power_supply/usb"
@@ -152,8 +155,22 @@ printf '720\n' > "$SYSROOT/mock_local_min"
 printf 'NIGHT_ENABLE=0\n' >> "$MODDIR/config.conf"
 echo 'PASS: night cap, next-poll readback, midnight and exact end on a live mock channel'
 
+session_request amp_ma=500
+wait_wired 500000
+grep -Fq '"target_ma": 500,' "$STATUS"
+echo "PASS: 500 mA session cap reaches mock wired node as 500000 uA"
+
+for _ in 1 2 3 4 5 6; do
+  grep -Fq '"limit_mismatch_samples": 3' "$STATUS" && break
+  sleep 1
+done
+grep -Fq '"limit_mismatch_samples": 3' "$STATUS"
+python3 -c 'import json, sys; s=json.load(open(sys.argv[1])); assert s["limit_mismatch_samples"] == 3 and s["limit_writable"] and s["limit_command"] == "unchanged" and s["limit_check"] == "match" and s["limit_effect"] == "divergent"' "$STATUS"
+[ "$(cat "$WIRED_NODE")" = 500000 ]
 session_request amp_ma=3000 wall_deci=410 mode=cc bypass=1
 wait_wired 3000000
+grep -Fq '"limit_mismatch_samples": 0' "$STATUS"
+echo 'PASS: three distinct mismatched samples warn without policy changes; bypass clears evidence'
 session_request amp_ma=5000 amp_ma=6000
 wait_wired 3000000
 session_request amp_ma=5000 wall_deci=521
@@ -275,6 +292,7 @@ set_focus com.miHoYo.Yuanshen
 wait_for_profile_status '"reason": "game_bypass:'
 grep -q '"state": "bypass_active"' "$STATUS" || { echo "FAIL: game bypass did not activate"; cat "$STATUS"; exit 1; }
 grep -Fq '"bypass_result": "enable_ok"' "$STATUS"
+grep -Fq '"bypass_check": "unavailable"' "$STATUS"
 grep -Eq '\[POLICY\].*step=-[1-9]' "$MODDIR/runtime/daemon.log"
 if grep -Eq '\[POLICY\].*com\.' "$MODDIR/runtime/daemon.log"; then
   echo "FAIL: policy event leaked package"; exit 1
@@ -400,6 +418,115 @@ printf 'amp_ma=3000\n' > "$SESSION_REQUEST"
 grep -Fq '"session_active": false' "$STATUS"
 grep -Fq '"target_ma": 12000' "$STATUS"
 
+# Only the isolated mock child is terminated. Observation must not replay a lease.
+"$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" &
+DPID=$!
+wait_wired 12000000
+kill -KILL "$DPID"; wait "$DPID" 2>/dev/null || :; DPID=""
+LEASE="$MODDIR/runtime/limit-wired.lease"
+[ -s "$LEASE" ]
+cp -p "$LEASE" "$WORKDIR/saved.lease"
+printf 'invalid' > "$LEASE"
+"$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" --once
+grep -Fq '"restore_pending": true' "$STATUS"
+[ "$(cat "$WIRED_NODE")" = 12000000 ] && [ "$(cat "$LEASE")" = invalid ] || exit 1
+cp -p "$WORKDIR/saved.lease" "$LEASE"
+CP_MODEL_NAME=OtherModel "$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" --once
+grep -Fq '"restore_pending": true' "$STATUS"
+[ "$(cat "$WIRED_NODE")" = 12000000 ] && [ -s "$LEASE" ] || exit 1
+echo 'PASS: damaged records and unmatched profiles cannot authorize recovery'
+sed -i 's/^DRY_RUN=0/DRY_RUN=1/' "$MODDIR/config.conf"
+"$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" --once
+[ -s "$LEASE" ] && [ "$(cat "$WIRED_NODE")" = 12000000 ] || exit 1
+grep -Fq '"restore_pending": true' "$STATUS"
+sed -i 's/^DRY_RUN=1/DRY_RUN=0/' "$MODDIR/config.conf"
+"$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" --once
+[ ! -e "$LEASE" ] && [ "$(cat "$WIRED_NODE")" = 15600000 ] || exit 1
+echo 'PASS: killed mock daemon retains baseline through dry restart and same-boot recovery'
+
+cp -p "$WORKDIR/saved.lease" "$LEASE"
+printf '2800000\n' > "$WIRED_NODE"
+"$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" --once
+grep -Fq '"restore_yielded": true' "$STATUS"
+[ "$(cat "$WIRED_NODE")" = 2800000 ] && [ ! -e "$LEASE" ] || exit 1
+cp -p "$WORKDIR/saved.lease" "$LEASE"
+printf '12000000\n' > "$WIRED_NODE"
+printf '%s\n' 00000000-0000-0000-0000-000000000002 > "$SYSROOT/proc/sys/kernel/random/boot_id"
+"$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" --once
+[ "$(cat "$WIRED_NODE")" = 12000000 ] && [ ! -e "$LEASE" ] || exit 1
+printf '15600000\n' > "$WIRED_NODE"
+echo 'PASS: external takeover and changed boot prevent baseline replay'
+
+# A killed Binder stop cannot be queried. Never replay or raise its limit.
+"$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" &
+DPID=$!
+wait_wired 12000000
+printf 'stop\n' > "$MODDIR/runtime/charge.request"
+wait_for_profile_status '"applied_stop": true'
+kill -KILL "$DPID"; wait "$DPID" 2>/dev/null || :; DPID=""
+cp "$SYSROOT/mock_micharge.log" "$WORKDIR/commands"
+held=$(cat "$WIRED_NODE")
+for attempt in 1 2; do
+  "$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" --once
+  grep -Fq '"stop_unconfirmed": true' "$STATUS"
+  grep -Fq '"reason": "hal_switch_unconfirmed"' "$STATUS"
+  [ "$(cat "$WIRED_NODE")" = "$held" ]
+  cmp "$WORKDIR/commands" "$SYSROOT/mock_micharge.log"
+done
+printf '%s\n' 00000000-0000-0000-0000-000000000003 > "$SYSROOT/proc/sys/kernel/random/boot_id"
+printf '15600000\n' > "$WIRED_NODE"
+"$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" --once
+[ ! -e "$MODDIR/runtime/switch-stop.guard" ]
+cmp "$WORKDIR/commands" "$SYSROOT/mock_micharge.log"
+echo 'PASS: interrupted Binder stop blocks replay and limit release through two restarts; new boot expires marker'
+
+# A failed release must pause policy writes, preserve the old path across an
+# override change and stay read-only until observation mode is disabled.
+NEXT_NODE="$SYSROOT/sys/class/power_supply/battery/second_limit"
+printf '7200\n' > "$NEXT_NODE"
+"$DAEMON_BIN" --moddir "$MODDIR" --sysfs-root "$SYSROOT" &
+DPID=$!
+wait_wired 12000000
+mv "$WIRED_NODE" "$WIRED_NODE.saved"; mkdir "$WIRED_NODE"
+printf '%s\n' DRY_RUN=1 POLL_SEC=1 HAL_OVERRIDE_ENABLE=1 HAL_WIRED_UNIT=mA \
+  HAL_WIRED_NODE=/sys/class/power_supply/battery/second_limit > "$MODDIR/config.next"
+mv "$MODDIR/config.next" "$MODDIR/config.conf"
+wait_for_profile_status '"restore_pending": true'
+grep -Fq '"effective_dry_run": true' "$STATUS"
+rmdir "$WIRED_NODE"; mv "$WIRED_NODE.saved" "$WIRED_NODE"
+touch "$MODDIR/runtime/reprobe.trigger"
+sleep 2
+[ "$(cat "$WIRED_NODE")" = 12000000 ] && [ "$(cat "$NEXT_NODE")" = 7200 ] || exit 1
+sed -i 's/^DRY_RUN=1/DRY_RUN=0/' "$MODDIR/config.conf"
+wait_for_profile_status '"backend": "override"'
+wait_wired 15600000
+grep -Fq '"restore_pending": false' "$STATUS"
+[ "$(cat "$NEXT_NODE")" = 12000 ]
+# Simulate an external takeover atomically with respect to the next poll.
+kill -STOP "$DPID"
+printf '3100\n' > "$NEXT_NODE"
+touch "$MODDIR/runtime/reprobe.trigger"
+kill -CONT "$DPID"
+wait_for_profile_status '"restore_yielded": true'
+sleep 2
+grep -Fq '"effective_dry_run": true' "$STATUS"
+[ "$(cat "$NEXT_NODE")" = 3100 ]
+touch "$MODDIR/runtime/reprobe.trigger"
+wait_for_profile_status '"restore_yielded": false'
+[ "$(cat "$NEXT_NODE")" = 12000 ]
+echo 'PASS: takeover blocks same-cycle and later policy writes until a second explicit probe'
+mv "$NEXT_NODE" "$NEXT_NODE.saved"; mkdir "$NEXT_NODE"
+kill -TERM "$DPID"; wait "$DPID"; DPID=""
+grep -Fq '"reason": "hal_restore_pending"' "$STATUS"
+grep -Fq '"running": false' "$STATUS"
+mkdir -p "$WORKDIR/uninstall/runtime"
+cp "$SCRIPT_DIR/module/uninstall.sh" "$WORKDIR/uninstall/"
+cp "$STATUS" "$WORKDIR/uninstall/runtime/status.json"
+if sh "$WORKDIR/uninstall/uninstall.sh" 2>"$WORKDIR/warn"; then exit 1; fi
+grep -q 'HAL restore pending' "$WORKDIR/warn"
+[ -f "$WORKDIR/uninstall/runtime/status.json" ]
+echo 'PASS: pending release blocks reprobe in observation, restores old path, reports incomplete shutdown'
+
 # Verify auto-degrade to Dry-Run on unknown readonly device
 RO_SYS="$WORKDIR/ro_sysfs"
 RO_MOD="$WORKDIR/ro_mod"
@@ -444,6 +571,8 @@ kill -TERM "$DPID"; wait "$DPID"; DPID=
 [ "$(cat "$BAT/charge_control_limit")" = 3 ]
 echo 'PASS: unverified writable interfaces stay read-only across a reprobe and stop request'
 
+mkdir -p "$RO_SYS/proc/sys/kernel/random"
+cp "$SYSROOT/proc/sys/kernel/random/boot_id" "$RO_SYS/proc/sys/kernel/random/boot_id"
 # Probe a writable true-bypass node, then fail an actual write after probe.
 BYPASS_NODE="$RO_SYS/sys/class/power_supply/battery/test_bypass"
 printf '0\n' > "$BYPASS_NODE"
@@ -460,6 +589,29 @@ SESSION_REQUEST="$RO_MOD/runtime/session.request"
 session_request bypass=1
 wait_status '"reason": "session_true_bypass"'
 [ "$(cat "$BYPASS_NODE")" = 1 ]
+kill -KILL "$DPID"; wait "$DPID" 2>/dev/null || :; DPID=""
+GUARD="$RO_MOD/runtime/switch-bypass.guard"
+[ -s "$GUARD" ]
+"$DAEMON_BIN" --moddir "$RO_MOD" --sysfs-root "$RO_SYS" &
+DPID=$!
+wait_status '"bypass_unconfirmed": true'
+grep -Fq '"effective_dry_run": true' "$STATUS"
+[ "$(cat "$BYPASS_NODE")" = 1 ]
+mv "$BYPASS_NODE" "$BYPASS_NODE.saved"
+printf '0\n' > "$BYPASS_NODE"
+touch "$RO_MOD/runtime/reprobe.trigger"
+sleep 2
+[ ! -f "$RO_MOD/runtime/reprobe.trigger" ] && [ -s "$GUARD" ] || exit 1
+grep -Fq '"bypass_unconfirmed": true' "$STATUS"
+mv "$BYPASS_NODE.saved" "$BYPASS_NODE"
+printf '0\n' > "$BYPASS_NODE"
+touch "$RO_MOD/runtime/reprobe.trigger"
+wait_status '"bypass_unconfirmed": false'
+[ ! -e "$GUARD" ]
+echo 'PASS: interrupted bypass only clears on matching node and verified off value'
+session_request bypass=1
+wait_status '"applied_bypass": true'
+grep -Fq '"bypass_check": "match"' "$STATUS"
 session_request bypass=0
 wait_status '"applied_bypass": false'
 [ "$(cat "$BYPASS_NODE")" = 0 ]
@@ -473,11 +625,11 @@ wait_status '"state": "temp_bypass"'
 grep -Fq '"bypass_result": "enable_ok"' "$STATUS"
 grep -q '"applied_bypass": true' "$STATUS"
 [ "$(cat "$BYPASS_NODE")" = 1 ]
-rm "$BYPASS_NODE"; mkdir "$BYPASS_NODE"
+mv "$BYPASS_NODE" "$BYPASS_NODE.saved"; mkdir "$BYPASS_NODE"
 printf '360\n' > "$RO_SYS/sys/class/power_supply/battery/temp"
 wait_status '"reason": "bypass_disable_failed_retry"'
 grep -Fq '"applied_bypass": true' "$STATUS"
-rmdir "$BYPASS_NODE"; printf '1\n' > "$BYPASS_NODE"
+rmdir "$BYPASS_NODE"; mv "$BYPASS_NODE.saved" "$BYPASS_NODE"
 wait_status '"bypass_result": "disable_ok"'
 grep -Fq '"applied_bypass": false' "$STATUS"
 [ "$(cat "$BYPASS_NODE")" = 0 ]

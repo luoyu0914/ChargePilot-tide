@@ -441,6 +441,7 @@
 </details>
 <details class="fold" id="group-limits"><summary><span class="tile"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-bolt"/></svg></span><span>本次充电诊断</span><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-arrow"/></svg></summary>
 <div class="fold-body">
+        <p id="diag-verdict" role="status">等待实时状态</p>
         <p class="q-sub" id="diag-code"></p>
         <div id="diag-values" class="kv-grid"></div>
         <p class="q-sub" id="diag-limit-note"></p>
@@ -485,10 +486,16 @@
     <button type="button" class="btn-ghost" id="compat-sample" disabled>只读采集当前场景</button>
     <button type="button" class="btn-ghost" id="compat-clear">清空本次样本</button>
     <p class="q-sub" id="compat-progress" role="status">尚未采集。可先导出基础报告。</p>
+    <details id="compat-evidence-box" hidden><summary>对照电池侧、输入侧与限流候选</summary>
+      <pre class="log-box" id="compat-evidence"></pre>
+    </details>
     <p class="q-sub">按品牌额外检查固定的厂商候选接口，仅记录权限位和受限原始读数（如电流、电压和温度）。未发现不等于不支持。场景由你标记，单位和写入效果尚未验证。样本仅在本次页面保留，同场景重采会替换旧值。</p>
-    <button type="button" class="btn-ghost" id="compat-preview" disabled>预览适配报告</button>
+    <label><input type="checkbox" id="compat-alerts" autocomplete="off" disabled>本次报告附带当前异常类别（可选）</label>
+    <p class="q-sub" id="compat-alert-note" role="status"></p>
+    <p class="q-sub" id="compat-report-privacy"></p>
+    <button type="button" class="btn-ghost" aria-describedby="compat-report-privacy" id="compat-preview" disabled>预览适配报告</button>
     <pre class="log-box" id="compat-json" hidden></pre>
-    <button type="button" class="btn-ghost" id="compat-export" disabled>保存适配报告到下载目录</button>
+    <button type="button" class="btn-ghost" id="compat-export" aria-describedby="compat-report-privacy" disabled>保存适配报告到下载目录</button>
     <p class="q-sub" id="compat-saved" role="status"></p>
     <details><summary>如何提交适配申请？</summary><p class="q-sub">在浏览器打开下方地址，选择下载目录里的适配报告，检查内容并确认提交。不是完整诊断快照。模块不会自动上传。</p><code>tide.luoyi0914.cn/submit.html</code></details>
   </div>

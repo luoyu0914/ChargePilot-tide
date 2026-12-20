@@ -1210,7 +1210,10 @@ static void test_channel_guards(cp_hal_t clean, cp_config_t *cfg) {
 
     h = clean;
     write_str(h.wired_node, "900000");
-    assert(!unlink(h.wireless_node) && !symlink(h.wired_node, h.wireless_node));
+    /* The link is resolved from its parent, not from a relative TMPDIR. */
+    char *target = realpath(h.wired_node, NULL);
+    assert(target && !unlink(h.wireless_node) && !symlink(target, h.wireless_node));
+    free(target);
     for (int i = 0; i < 2; ++i) {
         h = clean;
         s.src = i ? CHG_SRC_WIRELESS : CHG_SRC_WIRED;

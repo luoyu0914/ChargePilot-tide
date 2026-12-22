@@ -1,4 +1,4 @@
-VERSION ?= 1.5.0
+VERSION ?= 1.6.0-rc.1
 ZIP_OUT := ChargePilot-tide_v$(VERSION).zip
 
 CORE_SRCS := src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/oplus.c src/op_control.c src/op_enum.c src/scene.c src/cpu_temp.c src/telemetry.c src/app_policy.c src/app_activity.c

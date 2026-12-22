@@ -325,7 +325,7 @@
 
   }
 
-  const UI_VERSION = "1.5.0";
+  const UI_VERSION = "1.6.0-rc.1";
   const signals = {hold: "保持", tighten_rise: "持续升温，提前收紧", tighten_upper: "实温触发收紧", tighten_forecast: "预测触发收紧", relax_candidate: "可尝试回升"};
   const outcomes = {blocked:"初始状态或节点未确认，未写入", enable_ok: "开启命令成功", disable_ok: "关闭命令成功", enable_failed: "开启失败", disable_failed: "关闭失败", none: "尚未调用"};
   const currentResults = {retained:"保护期间保留较低上限", step_readback:"原厂档位已回读", step_pending:"等待档位回读", no_svooc:"未下发 SuperVOOC 档位", deferred: "等待旁路关闭，保留较低上限", idle: "未下发", observe: "仅观察", unsupported: "无可写节点", failed: "写入失败", ok: "已处理（旧版未分层）", unconfirmed: "命令已发送，回读未确认"};

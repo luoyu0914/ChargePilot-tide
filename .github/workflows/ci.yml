@@ -96,6 +96,6 @@ jobs:
             esac
             gh release create "${TAG}" \
               "${ZIP}" probe_device.sh SHA256SUMS.txt \
-              --title "ChargePilot-tide ${TAG}" \
-              "${FLAG[@]}" --generate-notes
+              --title "ChargePilot-tide v1.6.0-rc.1 RC 候选版 · 关闭实验实控，验收升级与稳定性" \
+              "${FLAG[@]}" --notes-file docs/RELEASE.md
           fi

@@ -1,7 +1,8 @@
 id=charge_pilot
-name=ChargePilot-tide
-version=v1.5.0
-versionCode=148
+name=ChargePilot-tide [Beta 测试版]
+version=v1.6.0-beta.1
+versionCode=149
+wiredPilot=1
 author=玖清雨「软件cccodroid+gpt-6.3-astra」
-description=预测温控、应用策略、夜间慢充与电量保护。小米 MCA / 一加 PJX110（一加原生控制为实验功能，默认关闭，实机效果待验证）。
-updateJson=https://raw.githubusercontent.com/luoyu0914/ChargePilot-tide/main/update.json
+description=潮汐有线实控需主动授权，注意真实写入风险。预测温控、应用策略、夜间慢充与电量保护。小米 MCA / 一加 PJX110（一加原生控制为实验功能，默认关闭，实机效果待验证）。
+updateJson=https://raw.githubusercontent.com/luoyu0914/ChargePilot-tide/main/update-beta.json

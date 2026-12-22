@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <time.h>
 
-#define CP_VERSION         "1.5.0"
+#define CP_VERSION         "1.6.0-beta.1"
 #define CP_MODULE_ID       "charge_pilot"
 #define CP_MAX_PATH        512
 #define CP_MAX_GAMES       256

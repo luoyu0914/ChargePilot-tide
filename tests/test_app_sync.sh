@@ -125,6 +125,8 @@ install_fixture() (
     if [ "$1" = -f ] && [ "$2" = "$d/old/${fail_copy:-}" ]; then return 1; fi
     command cp "$@"
   }
+  # Model the installer UID only inside this isolated subshell.
+  id() { [ "$*" = -u ] || return 1; echo "${fixture_uid:-0}"; }
   MODPATH=$d/new
   mkdir -p "$MODPATH"
   cp "$root/module/module.prop" "$root/module/config.conf" "$MODPATH/"
@@ -132,6 +134,14 @@ install_fixture() (
   abort() { fail "$*"; }
   . "$d/customize.sh"
 )
+if grep -qx 'wiredPilot=1' "$root/module/module.prop"; then
+  fixture_uid=2000
+  if install_fixture > "$d/nonroot.log" 2>&1; then fail 'accepted non-root pilot install'; fi
+  grep -Fq 'Wired pilot requires root' "$d/nonroot.log" || fail 'wrong non-root abort reason'
+  [ ! -d "$d/new/runtime" ] || fail 'started migration before root check'
+  unset fixture_uid
+fi
+fixture_uid=0
 install_fixture; [ -f "$d/new/runtime/fresh-app-defaults" ] || fail 'missing fresh defaults'
 grep -qx 'PRED_HORIZON_S=90' "$d/new/config.conf" || fail 'wrong default horizon'
 mv "$d/new" "$d/old"

@@ -9,7 +9,7 @@
 
 Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过默认离线的 WebUI 查看电池侧功率，按全局、云控分类或单个应用设置充电策略。限流、停充和真旁路是否可用，取决于本地配置和设备实际暴露的接口。
 
-**[下载 v1.4.0 正式版](https://github.com/luoyu0914/ChargePilot-tide/releases/download/v1.4.0/ChargePilot-tide_v1.4.0.zip) · [所有版本](https://github.com/luoyu0914/ChargePilot-tide/releases) · [用户使用教程](docs/USER_GUIDE.md) · [离线教程 HTML](docs/USER_GUIDE.html) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/luoyu0914/ChargePilot-tide/issues)**
+**[下载 v1.5.0 正式版](https://github.com/luoyu0914/ChargePilot-tide/releases/download/v1.5.0/ChargePilot-tide_v1.5.0.zip) · [所有版本](https://github.com/luoyu0914/ChargePilot-tide/releases) · [用户使用教程](docs/USER_GUIDE.md) · [离线教程 HTML](docs/USER_GUIDE.html) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/luoyu0914/ChargePilot-tide/issues)**
 
 > **升级前请注意**：此前只靠自动探测控制充电的设备，升级后将进入仅观察模式。请在「诊断 → 设备适配中心」核对本机状态，或查看[机型适配库](https://tide.luoyi0914.cn/)。
 

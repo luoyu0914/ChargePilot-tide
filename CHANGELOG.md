@@ -2,7 +2,7 @@
 
 All notable changes to **ChargePilot** (by `luoyi0914 & Gemini`) are documented in this file.
 
-## [v1.5.0] - 待发布（148）
+## [v1.5.0](https://github.com/luoyu0914/ChargePilot-tide/releases/tag/v1.5.0) - 正式版（148）
 
 - 充电时按秒采样，历史记录分段压缩为 Zstd，支持在诊断中导出。覆盖升级保留已有采样和用户配置，不迁移内测控制请求或授权。
 - 增加处理器温度显示和潮汐温控观察。正式构建不包含潮汐有线自适应内测入口；原有充电策略独立运行。

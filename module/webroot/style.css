@@ -4,14 +4,14 @@
   --soft:#eff4f5; --accent:#007763; --tint:#e2f6f0; --primary:#087663; --on-primary:#fff;
   --warn:#8c5200; --warning-bg:#fff1d9; --danger:#b33946; --error-bg:#ffe9e8;
   --shadow:0 3px 12px #19384304; --nav-height:calc(67px + env(safe-area-inset-bottom,0px));
-  --temp:#df633d; --pred:#9754d4; --curr:#276dda; --wall:#b87c00; --power:#008570;
+  --cpu:#b73678; --temp:#df633d; --pred:#9754d4; --curr:#276dda; --wall:#b87c00; --power:#008570;
 }
 @media (prefers-color-scheme:dark) {
   :root {
     --bg:#0c1317; --panel:#162126; --ink:#eef6f6; --muted:#a0b5bb; --border:#28383f;
     --soft:#202e34; --accent:#64dfc6; --tint:#163b35; --primary:#62e2c2; --on-primary:#032b24;
     --warn:#ffcd80; --warning-bg:#392d1b; --danger:#ff9599; --error-bg:#442329;
-    --temp:#ff9268; --pred:#bf93fa; --curr:#74adff; --wall:#eabb56; --power:#61dfbd;
+    --cpu:#ff97c2; --temp:#ff9268; --pred:#bf93fa; --curr:#74adff; --wall:#eabb56; --power:#61dfbd;
   }
 }
 * { box-sizing:border-box; min-width:0; -webkit-tap-highlight-color:transparent }
@@ -67,9 +67,14 @@ button:disabled { cursor:default; opacity:.48 }
 .watts { text-align:right; white-space:nowrap }
 .watts span,.telemetry span { display:block; color:#bad9d9; font-size:12px }
 .watts strong { font-size:clamp(21px,6vw,30px); font-weight:580; letter-spacing:-.5px }
-.telemetry { display:grid; grid-template-columns:1fr 1.22fr 1fr; text-align:center; gap:3px; padding-top:7px }
+.telemetry { display:grid; grid-template-columns:1fr 1fr 1.22fr 1fr; text-align:center; gap:3px; padding-top:7px }
 .telemetry>div+div { border-left:1px solid #c1ebe528 }
-.telemetry b { display:block; white-space:nowrap; margin-top:3px; font-size:clamp(14px,4vw,18px); font-weight:570 }
+.telemetry b { display:block; white-space:nowrap; margin-top:3px; font-size:clamp(13px,3.55vw,18px); font-weight:570 }
+@media (max-width:389px) {
+  .sea { bottom:115px }
+  .telemetry { grid-template-columns:1fr 1fr; row-gap:13px }
+  .telemetry>div:nth-child(3) { border-left:none }
+}
 .control-card { padding-top:14px }
 #current-rule { display:flex; width:100%; justify-content:start; text-align:left; gap:11px; min-height:45px }
 #current-rule:disabled { opacity:1 }
@@ -90,6 +95,7 @@ button:disabled { cursor:default; opacity:.48 }
 .seg-control { padding:4px; background:var(--soft); border-radius:14px; display:flex; gap:2px }
 .seg-control button { flex:1; padding:9px 7px; color:var(--muted); font-weight:540; border-radius:11px }
 .seg-control .active { background:var(--panel); color:var(--accent); box-shadow:0 1px 4px #071d2512; font-weight:650 }
+.plot .card-head { flex-wrap:wrap }
 .plot .seg-control { padding:3px; font-size:12px }
 .plot .seg-control button { padding:7px 11px; flex:auto }
 .plot svg { display:block; width:100%; font-size:11.5px; fill:var(--muted); margin:7px 0 }
@@ -291,3 +297,29 @@ th:first-child { width:27% } th:nth-child(2) { width:22% }
   .hero-main { margin-bottom:53px }
   .sea { height:90px; bottom:66px }
 }
+
+/* Charge history */
+#hist-open { flex:none }
+.hist-row,#hist-metrics { display:flex; align-items:center; gap:6px; flex-wrap:wrap; justify-content:space-between; margin-top:10px }
+#tab-history .hist-row button,#hist-metrics button,#hist-clear { min-height:40px; border-radius:12px; background:var(--soft); padding:6px 12px; color:var(--accent); font-size:13px }
+#hist-select { margin-top:12px; font-size:14px }
+#hist-summary { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:14px }
+#hist-summary div { padding:11px; background:var(--soft); color:var(--muted); border-radius:13px; font-size:12px }
+#hist-summary b { display:block; color:var(--ink); font-size:18px }
+#hist-metrics { justify-content:flex-start }
+#hist-metrics button[aria-pressed=true] { box-shadow:inset 0 0 0 1.5px var(--series); color:var(--ink) }
+#hist-metrics button::before { content:""; background:var(--series); border-radius:4px; height:9px; width:9px }
+#hist-metrics button[aria-pressed=false] { color:var(--muted); opacity:.75 }
+#hist-charts { touch-action:pan-y; user-select:none; cursor:crosshair }
+#hist-charts svg { display:block; width:100%; font-size:13px; fill:var(--muted) }
+#hist-charts strong,.hist-row span,#hist-count,#hist-size { font-size:13px; font-weight:560; color:var(--muted) }
+#hist-point { font-weight:560; font-size:13px; line-height:1.8; margin-top:6px }
+#hist-slider { width:100%; margin:10px 0 }
+#hist-events { max-height:210px; overflow:auto; font-size:13px; color:var(--muted) }
+#hist-events button { width:100%; padding:10px 0; border-bottom:1px solid var(--border); justify-content:flex-start; text-align:left; font-weight:500 }
+#hist-clear,#tab-history #hist-delete { color:var(--danger); background:var(--error-bg); margin-top:10px }
+#hist-confirm p { margin-top:12px }
+#tab-history .page-head h1 { font-size:21px }
+#hist-learn-data { max-height:260px; overflow:auto; font-size:13px }
+#hist-learn-data p { white-space:pre-line; padding:10px 0; border-bottom:1px solid var(--border) }
+#hist-learn-status { overflow-wrap:anywhere; margin-top:8px }

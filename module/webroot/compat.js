@@ -2,6 +2,8 @@
  * request a list of public records. A device code alone never proves a match. */
 (function () {
   'use strict';
+  const candidates = new Set((window.tideCandidates || []).map(pair => JSON.stringify(pair)));
+  const candidate = s => candidates.has(JSON.stringify([deviceCode(s),s?.model]));
   const features = {wired:'有线限流', wireless:'无线限流', stop:'停充', bypass:'真旁路'};
   const descriptions = {configured:'有配置，待验证', verified:'实测支持', unsupported:'确认不支持', unknown:'待确认'};
   const grades = ['', '已识别', '部分验证', '完整验证'];
@@ -51,7 +53,7 @@
     const usb = online('usb'), ac = online('ac'), wireless = online('wireless');
     const wired = usb === '1' || ac === '1';
     if (scene === 'none') {
-      if (wired || wireless === '1') return 'conflict';
+      if (wired || wireless === '1' || values['battery/status']?.[1] === 'Charging') return 'conflict';
       return usb === '0' && wireless === '0' ? 'consistent' : 'missing';
     }
     if (scene === 'wireless') {
@@ -60,6 +62,27 @@
     }
     if (wireless === '1' || (usb === '0' && ac === '0')) return 'conflict';
     return wired ? 'consistent' : 'missing';
+  }
+  // Compare identical paths from this page only, never merge MCA aliases.
+  function wiredPair({none, wired}) {
+    if (!wired) return '有线核对：请在电池实际充入时采集有线场景。';
+    if (wired['battery/status']?.[1] !== 'Charging')
+      return '有线核对：未确认电池正在充入，满电或暂停时请稍后重采。';
+    if (!none) return '有线核对：还缺未插电样本，请拔线后等待状态稳定再采集。';
+    if (sceneEvidence('none', none) !== 'consistent' || wired['usb/online']?.[1] !== '1' ||
+        wired['wireless/online']?.[1] !== '0') return '有线核对：供电信号不足，不能确认纯有线场景。';
+    const paths = ['mca/wired_chg_curr','xm/wired_chg_curr','battery/constant_charge_current',
+      'battery/constant_charge_current_max','main/constant_charge_current_max'];
+    const rows = [];
+    for (const path of paths) {
+      const a = none[path]?.[1], b = wired[path]?.[1];
+      if (a == null && b == null) continue;
+      const note = !/^\d+$/.test(a) || !/^\d+$/.test(b) ? '缺少同路径有效读数' :
+        Number(b) === 0 ? '有线时为零，不能用作恢复基线' :
+        Number(a) === Number(b) ? '读数未变，不能证明限流有效' : '读数有变化，尚未验证限流和恢复';
+      rows.push(`${path}：${a ?? '缺失'} → ${b ?? '缺失'} · ${note}`);
+    }
+    return '有线核对：' + (rows.length ? '未插电 → 有线（原值）\n' + rows.join('\n') : '未找到可对照的线性限流候选。');
   }
   // Classify only the existing, user-requested snapshot. No new reads or unit guesses.
   function currentEvidence(samples) {
@@ -74,6 +97,7 @@
       ['厂商候选，语义待核实', /^(mca|xm|oplus|vivo|samsung|pixel|huawei)\//]
     ];
     const lines = ['仅列原值，单位与正负方向未校准。输入侧和电池侧不能直接比较，权限位不证明控制生效。'];
+    if (samples.none || samples.wired) lines.push(wiredPair(samples));
     const battery = row => row?.['battery/current_now']?.[1];
     for (const scene of ['wired','wireless']) {
       const base = samples.none, row = samples[scene];
@@ -179,7 +203,7 @@
         id('result').textContent = ''; id('records').textContent = '';
       }
       id('level').textContent = !ready ? '等待实时状态' : h.profile ? '本地配置' :
-        h.backend === 'oplus:pjx110:experimental' ? '一加 · 原生策略' : h.backend === 'oplus:pjx110:monitor' ? '一加 · 仅观察' : h.backend === 'override' ? '手动覆写' : '未匹配配置';
+        h.backend === 'oplus:pjx110:experimental' ? '一加 · 原生策略' : h.backend === 'oplus:pjx110:monitor' ? '一加 · 仅观察' : h.backend === 'override' ? '手动覆写' : candidate(s) ? '本地候选 · 待验证' : '未匹配配置';
       id('query').disabled = !ready || !code || busy;
       const canSample = ready && s.effective_dry_run === true && s.sample_valid !== false && s.state !== 'sensor_missing';
       id('sample').disabled = !canSample || saving || sampling;
@@ -200,8 +224,21 @@
       id('policy').textContent = !ready ? '请等待守护进程更新，暂不使用历史状态。' :
         h.backend === 'oplus:pjx110:experimental' ? '原厂请求由本机策略管理，实机效果待验证。' :
         h.backend === 'oplus:pjx110:monitor' ? '已匹配一加 PJX110，当前仅观察。自动策略及各接口状态见概览。' :
+        candidate(s) && s.unverified_device ? '已匹配本地候选，尚未验证限流通道，强制仅观察。请在未插电和有线充电时各采集一次。' :
         s.unverified_device ? '未匹配本地配置，已强制仅观察。机型库记录不能解锁硬件控制。' :
         '实际探测结果见下方「设备与 HAL 能力」。探测到接口不代表已实测。';
+      if (ready && h.backend === 'auto:xiaomi_mca' && s.unverified_device && s.effective_dry_run) {
+        const note = new Map([
+          ['waiting','请接入有线充电器，等待电池实际充入。'],
+          ['source','需确认 USB 在线且无线离线，请检查供电信号。'],
+          ['invalid','节点不可读、格式异常或权限变化，请重新探测。'],
+          ['conflict','两次读取或不同路径的原值不一致，请等待读数稳定。'],
+          ['range','原值为零或超出候选范围，不作为恢复基线。'],
+          ['sampling','正在核对同一节点的连续读数。'],
+          ['consistent','同一节点连续 3 次原值一致。尚未验证单位、限流效果和退出恢复。']
+        ]).get(h.mca_check);
+        if (note) id('policy').textContent += ' MCA 有线：' + note;
+      }
       id('query').textContent = code && ready ? `查询机型库 · ${code}` : '查询机型库';
     }
     group.addEventListener('toggle', async () => {
@@ -218,7 +255,7 @@
         update(); if (seq !== sequence) return;
         if (response.errno !== 0 || response.stdout.length > 32768) throw Error('offline');
         const data = JSON.parse(response.stdout), rows = recordText(data,code);
-        id('result').textContent = !rows.length ? '未收录该代号（L0）。建议只读观察，或导出报告申请适配。' :
+        id('result').textContent = !rows.length ? '公开库未收录该代号（L0），不代表未上报。' + (candidate(getStatus()) ? '已列为本地候选，尚待验证。' : '可导出报告申请适配。') :
           `同代号共 ${data.total} 条${data.total > 10 ? '，仅展示前 10 条' : ''}。请核对型号、系统与内核；以下等级仅属于库中记录。`;
         for (const text of rows) {
           const block = document.createElement('article'); block.textContent = text; id('records').appendChild(block);
@@ -252,6 +289,7 @@
         id('evidence').textContent = currentEvidence(samples);
         const extra = Object.keys(values).filter(k => /^(mca|xm|oplus|vivo|samsung|pixel|huawei)\//.test(k)).length;
         id('progress').textContent = '已采集：'+Object.keys(samples).map(k => scenes[k]+' '+Object.keys(samples[k]).length+' 项').join(' · ')
+          + (scene === 'wired' && values['battery/status']?.[1] !== 'Charging' ? '。未确认正在充入，建议稍后重采。' : '')
           + (extra ? `。本次包含 ${extra} 个厂商候选项，待验证。` : '。本次仅发现通用项。');
       } catch {
         if (token === epoch) id('progress').textContent = '采集失败或数据不完整，未替换已有样本。';

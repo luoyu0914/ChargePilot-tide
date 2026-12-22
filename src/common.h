@@ -5,12 +5,12 @@
 #include <stdint.h>
 #include <time.h>
 
-#define CP_VERSION         "1.4.0"
+#define CP_VERSION         "1.5.0"
 #define CP_MODULE_ID       "charge_pilot"
 #define CP_MAX_PATH        512
 #define CP_MAX_GAMES       256
 #define CP_MAX_PKG_LEN     128
-#define CP_HISTORY_MAX     720
+#define CP_HISTORY_MAX     121
 #define CP_LOG_MAX_BYTES   (256 * 1024)
 
 typedef enum {

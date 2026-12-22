@@ -87,6 +87,7 @@ typedef struct {
     bool temp_bypass_active; /* temperature hysteresis, independent of winning policy */
     bool thermally_throttled;
     int thermal_ma;
+    double next_rise_guard_s;
     double last_tighten_s;
     double last_relax_s;
     charge_src_t last_src;

@@ -87,6 +87,7 @@ void engine_reset_session(cp_engine_t *eng) {
     eng->temp_bypass_active = false;
     eng->thermally_throttled = false;
     eng->thermal_ma = 0;
+    eng->next_rise_guard_s = 0;
     eng->last_tighten_s = -1000.0;
     eng->last_relax_s = -1000.0;
     eng->last_src = CHG_SRC_NONE;
@@ -162,7 +163,16 @@ static int update_thermal_stepper(cp_engine_t *eng, const cp_config_t *cfg, cons
             eng->thermally_throttled = true;
             eng->last_tighten_s = in->now_s;
         }
-    } else if (eng->thermally_throttled && pred->signal == PRED_RELAX_CANDIDATE) {
+    } else if (pred->signal == PRED_TIGHTEN_RISE) {
+        /* A gentle pre-step must not delay the regular or hard protections. */
+        if (in->now_s >= eng->next_rise_guard_s &&
+            in->now_s - eng->last_tighten_s >= TIGHTEN_COOLDOWN_S) {
+            int drop = clamp_int(eng->thermal_ma / 10, 200, 1000);
+            eng->thermal_ma = clamp_int(eng->thermal_ma - drop, cfg->min_safe_ma, ceil_ma);
+            eng->thermally_throttled = true;
+            eng->next_rise_guard_s = in->now_s + 30.0;
+        }
+    } else if (eng->thermally_throttled && in->now_s >= eng->next_rise_guard_s && pred->signal == PRED_RELAX_CANDIDATE) {
         /* Margin below the lower edge, not below the wall itself. */
         double margin = (active_wall - cfg->band_deci) / 10.0 - pred->control_temp_c;
         double cooldown = margin >= 2.0 ? 9.0 : margin >= 1.0 ? 12.0 : 15.0;
@@ -216,6 +226,7 @@ static engine_decision_t decide(cp_engine_t *eng, const cp_config_t *cfg, const 
         predictor_reset(&eng->predictor);
         eng->thermally_throttled = false;
         eng->thermal_ma = 0;
+        eng->next_rise_guard_s = 0;
         eng->last_tighten_s = -1000.0;
         eng->last_relax_s = -1000.0;
     }

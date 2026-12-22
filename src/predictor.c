@@ -44,6 +44,24 @@ void predictor_push(cp_predictor_t *p, double now_s, int temp_deci_c) {
     }
 }
 
+/* Catch a rapid restart before a minute of data is available. Require
+ * sustained heating in both halves, not a jump in one sensor reading. */
+static bool sustained_rise(const cp_predictor_t *p, int wall) {
+    int end = p->count - 1;
+    const pred_sample_t *s = p->samples;
+    if (end < 10 || s[end].temp_deci_c < wall - 10 ||
+        s[end].temp_deci_c < s[end-1].temp_deci_c) return false;
+    for (int n = 1; n <= 30 && n <= end; ++n) {
+        int i = end - n;
+        double dt = s[i+1].time_s - s[i].time_s;
+        if (dt < 0.8 || dt > 1.5) return false;
+        if (n != 10 && n != 30) continue;
+        int a = s[i].temp_deci_c, b = s[end - n/2].temp_deci_c, c = s[end].temp_deci_c;
+        if (b - a >= 2 && c - b >= 2 && c - a >= (n == 10 ? 5 : 4)) return true;
+    }
+    return false;
+}
+
 pred_result_t predictor_evaluate(const cp_predictor_t *p, int wall_deci_c, int band_deci_c, int horizon_s) {
     pred_result_t res;
     memset(&res, 0, sizeof(res));
@@ -97,6 +115,8 @@ pred_result_t predictor_evaluate(const cp_predictor_t *p, int wall_deci_c, int b
         res.signal = PRED_TIGHTEN_UPPER;
     } else if (valid && slope_deci_per_s > 0.02 + 1e-12 && control >= upper - 1e-9) {
         res.signal = PRED_TIGHTEN_FORECAST;
+    } else if (sustained_rise(p, wall_deci_c)) {
+        res.signal = PRED_TIGHTEN_RISE;
     } else if (valid && !rebound && control < lower - 1e-9 && slope_deci_per_s <= 0.02 + 1e-12) {
         res.signal = PRED_RELAX_CANDIDATE;
     } else {
@@ -114,6 +134,7 @@ pred_result_t predictor_evaluate(const cp_predictor_t *p, int wall_deci_c, int b
 
 const char *pred_signal_name(pred_signal_t sig) {
     switch (sig) {
+        case PRED_TIGHTEN_RISE: return "tighten_rise";
         case PRED_TIGHTEN_UPPER:    return "tighten_upper";
         case PRED_TIGHTEN_FORECAST: return "tighten_forecast";
         case PRED_RELAX_CANDIDATE:  return "relax_candidate";

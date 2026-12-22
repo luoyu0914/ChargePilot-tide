@@ -21,6 +21,7 @@ typedef struct {
     int power_mw;         /* estimated battery-side power (mW) */
     char status[32];      /* Charging / Discharging / Full / Not charging */
     char protocol[32];    /* PD_PPS / USB_PD / QC / Wireless / Unknown */
+    const char *mca_check; /* observation only; never an authorization */
     long wired_readback;  /* current readback from wired control node (-1 if N/A) */
     long wireless_readback;
 } sensor_snapshot_t;
@@ -46,6 +47,10 @@ typedef struct {
     char profile_used[64];
     uint32_t caps; /* detected interfaces are also useful in observation mode */
     bool control_configured; /* matched local profile or explicit manual override */
+
+    int mca_path; /* 1-based index, auto detection only */
+    unsigned mca_matches, mca_paths;
+    limit_origin_t mca_last;
 
     /* Wired current limit node */
     char wired_node[CP_MAX_PATH];

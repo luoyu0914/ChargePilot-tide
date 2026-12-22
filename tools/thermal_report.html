@@ -1,0 +1,52 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChargePilot-tide · 热闭环对比</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b1422;color:#e6f0ff;font:14px/1.55 system-ui;font-variant-numeric:tabular-nums}main{max-width:790px;margin:auto;padding:16px}header,small{color:#60ddca;letter-spacing:1px}h1{font-size:24px;margin:6px 0}p{margin:6px 0 12px;color:#b3c6db}section,details{background:#132238;border:1px solid #293e58;border-radius:16px;padding:14px;margin:12px 0}nav{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}button,select{border:1px solid #35506d;background:#16293e;color:inherit;border-radius:9px;padding:10px 3px;font:inherit}button[aria-pressed=true]{color:#081926;background:#66dec9;font-weight:700}label{display:inline-block;margin:10px 10px 0 0}select{padding:5px}b{color:#6fead5}i{font-style:normal;color:#ffb66a}em{font-style:normal;color:#ff8c9d}svg{display:block;width:100%;touch-action:pan-y}text{fill:#aac0d6;font-size:11px}input{width:100%;accent-color:#60ddca}table{border-collapse:collapse;width:100%;text-align:right}td,th{padding:7px 3px;border-bottom:1px solid #2b4058}td:first-child,th:first-child{text-align:left}td:nth-child(2){color:#ffbc70}td:nth-child(3){color:#67e4d2}summary{cursor:pointer}output{display:block;min-height:42px}#note{margin-top:12px;color:#c1d3e5}.pic .cursor,.pic nav,.pic label,.pic details,.pic output,.pic input,.pic #note{display:none}.pic main{max-width:600px}.pic section{margin:7px 0}
+td:nth-child(4),strong.adapt{color:#c3afff} .pic header{font-size:13px} @media(max-width:380px){table{font-size:12px}section{padding:9px}}
+</style><main>
+<header>CHARGEPILOT-TIDE　 /　 1 Hz × 1200 s</header><h1>热闭环 · 策略对比</h1>
+<p>同一组环境与负载，分别计算三条温度轨迹。合成模型，非实机测量。</p>
+<nav><button>息屏</button><button>游戏</button><button>高温</button><button>压力</button><button>散热器</button><button>负载突变</button></nav>
+<label>内阻 <select id="r"><option>20</option><option selected>30</option><option>40</option></select> mΩ</label>
+<label>传感器时间常数 <select id="lag"><option>4</option><option selected>8</option><option>12</option></select> 秒</label>
+<section><strong id="env"></strong><p><i>━ 原策略</i>　<b>━ 预调</b>　<strong class="adapt">━ 自适应</strong>　<em>┄ 温墙</em></p>
+<div id="chart"></div><input type="range" min="0" max="1199" value="420" aria-label="逐秒对照"><output></output>
+<table><thead><tr><th>20 分钟统计</th><th>原策略</th><th>预调</th><th>自适应</th></tr></thead><tbody></tbody></table><div id="note"></div></section>
+<details open><summary>参数变化后，结果还成立吗？</summary><p id="sweep"></p><p>每个场景组合 3 档内阻和 3 档传感器时间常数。它们是敏感性检查，不是 9 台真实设备，也不是独立验证集。</p></details>
+<details><summary>模型、策略和指标说明</summary><p>电池与机身分别储热，热容量 110 / 90 J/K，节点间热导 0.8 W/K。电池发热 I²R，机身发热为固定负载加 0.16 I W。机身通过线性热导散热至环境。初始电池温度按场景为 35 / 37 / 39 / 39 / 38 / 38°C，机身低 1°C。每秒更新一次，传感器一阶滞后并量化到 0.1°C。电流每秒向目标移动剩余差值的 1/3，停充立即归零。</p>
+<p>原策略使用构建时的项目引擎。预调策略每 10 秒以过去 30 秒的升温速度外推 90 秒，在温墙下方 0.3°C（游戏）或 0.4°C（息屏）提前限流，仅能降低当前引擎给出的目标。自适应策略每 10 秒根据 40 秒的温升与均方电流估算净散热，并按温度余量调节限流。负值表示估算有外部热输入或模型误差，对应瞬时平衡电流记为 0，不代表应当停充。两种附加限制均服从原引擎。三条轨迹各自反馈；上限 12 A，游戏 2 A，47°C 传感器硬保护保留。未启用旁路。</p>
+<p>图中为模型电池温度和响应电流。超墙时长按电池温度严格大于温墙的秒数计算，不等于触发硬保护。目标变更统计相邻秒的电流目标变化次数，不代表实际写入次数。电流总变动为相邻秒电流差绝对值之和，包含起步和停充，不等于振荡次数。固定 SOC 45%，没有模拟电压、充满降流、厂商限流和游戏降频，平均电流不能换算成实机续航或充电时间。</p></details>
+</main><script>
+const runs=/*TRACES*/null;
+const $=q=>document.querySelector(q), tabs=[...document.querySelectorAll('button')];
+const names=['idle','game','hot','stress','cooler','burst'], env=['息屏 · 25°C / 0.7 W / 0.24 W/K','游戏 · 27°C / 3 W / 0.24 W/K','高温息屏 · 35°C / 0.9 W / 0.18 W/K','高温游戏 · 35°C / 4.5 W / 0.20 W/K','散热器 · 30°C / 0.9 W / 0.20 → 0.55 W/K','游戏负载 · 28°C / 2 → 5 W / 0.24 W/K'];
+let mode=0, run;
+const x=t=>41+342*t/1199, slider=$('input');
+function plot(lines,k){
+ const values=lines.flat(),lo=k?0:Math.floor(Math.min(...values,run.wall)-0.4), hi=k?(mode%2?2.2:12.5):Math.ceil(Math.max(...values,run.wall)+0.4), y=n=>145-118*(n-lo)/(hi-lo);
+ let s=`<text x="4" y="13">${k?'响应电流 · A':'电池温度 · °C'}</text>`;
+ function line(a,b,c,d,col='#30455d',dash='none'){s+=`<path stroke="${col}" stroke-dasharray="${dash}" d="M${a} ${b}L${c} ${d}"/>`}
+ for(let i=0;i<=4;i++){const v=lo+i*(hi-lo)/4,h=y(v),a=x(i*1199/4);line(41,h,383,h);line(a,27,a,145);s+=`<text x="35" y="${h+4}" text-anchor="end">${v.toFixed(1)}</text><text x="${a}" y="161" text-anchor="middle">${5*i}</text>`}
+ if(mode>=4)s+=`<rect x="${x(300)}" y="27" width="${x(780)-x(300)}" height="118" fill="#a799ff" opacity=".12"/>`;
+ if(!k){line(41,y(run.wall),383,y(run.wall),'#ff8c9d','4 3');if(hi>47)line(41,y(47),383,y(47),'#f65a75','1 2')}
+ lines.forEach((l,j)=>{s+=`<polyline points="${l.map((v,t)=>x(t).toFixed(2)+','+y(v).toFixed(2)).join(' ')}" fill="none" stroke="${['#ffbc70','#67e4d2','#c3afff'][j]}" stroke-width="${[3,2.4,1.7][j]}"/>`});
+ return `<svg viewBox="0 0 400 173">${s}<text x="383" y="13" text-anchor="end">${k?'时间 · 分钟':`温墙 ${run.wall}°C`}</text><path class="cursor" d="M0 25V145" stroke="#eff6ff" stroke-opacity="0.55"/></svg>`;
+}
+function point(){const t=+slider.value;document.querySelectorAll('.cursor').forEach(c=>c.setAttribute('transform',`translate(${x(t)} 0)`));$('output').innerHTML=`${Math.floor(t/60)} 分 ${t%60} 秒　`+run.lines.map((l,i)=>`<i>${l[0][t].toFixed(2)}</i> / <b>${l[1][t].toFixed(2)}</b> / <strong class="adapt">${l[2][t].toFixed(2)}</strong> ${i?'A':'°C'}`).join('<br>');
+ const [net,eq]=run.observer[t];
+ $('output').innerHTML+=net===null?'<br>估算暂停或预热中':`<br>净散热估计 ${net.toFixed(2)} W · 瞬时平衡 ${eq.toFixed(2)} A`;
+}
+function draw(){
+ const name=names[mode];run=runs[`${name}-${$('#r').value}-${$('#lag').value}`];tabs.forEach((b,i)=>b.setAttribute('aria-pressed',i===mode));
+ $('#env').textContent=env[mode];$('#chart').innerHTML=run.lines.map(plot).join('');
+ const [a,b,c]=run.stats;
+ $('tbody').innerHTML=['峰值温度 °C','超过温墙 s','平均电流 A','硬保护停充 s','电流总变动 A','目标变更次数'].map((v,i)=>`<tr><td>${v}</td><td>${(a[i]+1e-9).toFixed(i%2?0:2)}</td><td>${(b[i]+1e-9).toFixed(i%2?0:2)}</td><td>${(c[i]+1e-9).toFixed(i%2?0:2)}</td></tr>`).join('');
+ $('#note').textContent=mode>=4?'阴影区间（第 5 至 13 分钟）开启散热器或加大游戏负载，之后恢复。':mode===3?'压力测试：固定游戏负载在停充后仍持续加热机身。图中细点线为 47°C，停充由滞后的传感器触发。':'环境温度 / 机身固定热负载 / 对外热导。拖动图表或滑块查看三条轨迹。';
+ const pairs=Object.entries(runs).filter(([k])=>k.startsWith(name+'-')).map(([,v])=>v.stats);
+ const n=i=>pairs.filter(([a,b,c])=>c[i]<a[i]).length;
+ $('#sweep').textContent=`9 组对照中，自适应相对原策略峰值更低 ${n(0)} 组，超墙时间更短 ${n(1)} 组，平均电流更低 ${n(2)} 组，电流总变动更小 ${n(4)} 组，目标变更更少 ${n(5)} 组。`;
+ document.querySelectorAll('svg').forEach(svg=>{const move=e=>{slider.value=Math.round(1199*((e.clientX-svg.getBoundingClientRect().left)*400/svg.clientWidth-41)/342);point()};svg.onpointerdown=e=>{svg.setPointerCapture(e.pointerId);move(e)};svg.onpointermove=e=>{if(svg.hasPointerCapture(e.pointerId))move(e)}});point();
+}
+tabs.forEach((b,i)=>b.onclick=()=>{mode=i;draw()});$('#r').onchange=$('#lag').onchange=draw;slider.oninput=point;
+if(location.hash==='#pic'){document.body.className='pic';mode=4}draw();
+</script></html>

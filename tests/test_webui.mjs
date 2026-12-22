@@ -6,7 +6,7 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webroot = path.resolve(__dirname, "../module/webroot");
+const webroot = process.env.CP_PACKAGED_WEBROOT || path.resolve(__dirname, "../module/webroot");
 
 const html = fs.readFileSync(path.join(webroot, "index.html"), "utf8");
 const css = fs.readFileSync(path.join(webroot, "style.css"), "utf8");
@@ -23,6 +23,13 @@ assert.equal(externalUrlRe.test(js), false, "app.js must not contain external UR
 
 // The policy subpage is internal. Every static id, setting group and accessible control is unique.
 const allIds = [...html.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
+const historyJs = fs.readFileSync(path.join(webroot, "history.js"), "utf8");
+new vm.Script(historyJs, { filename: "history.js" });
+assert.equal(externalUrlRe.test(historyJs), false);
+assert.match(html, /<script src="history\.js"><\/script>[\s\S]*<script src="app\.js">/);
+assert.ok(allIds.includes("tab-history"));
+for (const [, name] of historyJs.matchAll(/\b(?:el|on)\('([a-z-]+)'/g))
+  assert.ok(allIds.includes(`hist-${name}`), `missing history control: ${name}`);
 assert.equal(allIds.length, new Set(allIds).size);
 assert.equal((html.match(/class="tab-btn/g) || []).length, 3);
 for (const m of html.matchAll(/<label for="([^"]+)"/g)) assert.ok(allIds.includes(m[1]), m[1]);
@@ -50,7 +57,7 @@ class MockElement {
     this.checked = false;
     this.textContent = "";
     this.innerHTML = "";
-    this.style = {};
+    this.style = { setProperty(key, value) { this[key] = value; } };
     this.attrs = {};
     this.children = [];
     this.listeners = {};
@@ -80,6 +87,9 @@ class MockElement {
   close() { this.open = false; }
   focus() {}
   appendChild(c) { this.children.push(c); return c; }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  get childElementCount() { return this.children.length; }
   querySelector(sel) {
     if (sel === ".kv-k") return (this._kvK ||= new MockElement("div"));
     if (sel === ".kv-v") return (this._kvV ||= new MockElement("div"));
@@ -125,7 +135,7 @@ const mockFs = {
     source: "wired",
     protocol: "PD_PPS",
     screen: "idle",
-    temp_c: 35.2,
+    temp_c: 35.2, cpu_temp_c: 55.7, cpu_zone: 8, cpu_zones_valid: 3,
     pred_temp_c: 36.1,
     slope_c_min: 1.2,
     active_wall_c: 43.0,
@@ -157,8 +167,8 @@ const mockFs = {
   "/data/adb/modules/charge_pilot/runtime/history.csv":
     "ts,temp_c,pred_c,wall_c,current_ma,target_ma,soc,state,src\n" +
     "1000,33.0,33.5,43.0,7000,12000,60,thermal,wired\n" +
-    "1003,33.5,34.2,43.0,6800,12000,61,thermal,wired\n" +
-    "1006,34.1,35.0,43.0,6500,12000,62,thermal,wired\n",
+    "1003,33.5,34.2,43.0,6800,12000,61,thermal,wired,27000,4100,hold,0,active,,,off,,,,,54.1\n" +
+    "1004,34.1,35.0,43.0,6500,12000,62,thermal,wired,26300,4100,hold,0,active,,,off,,,,,55.7\n",
   "/data/adb/modules/charge_pilot/runtime/daemon.log": "2026-12-02T00:00:00Z [INFO] ChargePilot started\n"
 };
 
@@ -168,6 +178,7 @@ let sample = () => ({errno:1,stdout:""});
 let lookup = () => ({errno:1,stdout:''});
 const mockExec = (cmd) => {
   executedCmds.push(cmd);
+  if (cmd.includes("--export-history >")) return {errno:0,stdout:"saved\n"};
   if (cmd.endsWith("/device-catalog.sh' oplus-extra")) return {errno:0,stdout:'battery/cool_down\tro\t0\n.\n'};
   if (cmd.endsWith("/device-catalog.sh' sample")) return sample();
   if (cmd.endsWith("/device-catalog.sh' info")) return {errno:0,stdout:'Redmi\nsun\n17\n6.6.118\n.\n'};
@@ -234,6 +245,7 @@ sandbox.__CP_MOCK_EXEC__ = mockExec;
 sandbox.__CP_NO_AUTOPOLL__ = true;
 
 vm.runInNewContext(fs.readFileSync(path.join(webroot,'oplus.js'),'utf8'), sandbox, {filename:'oplus.js'});
+vm.runInNewContext(fs.readFileSync(path.join(webroot,'reported.js'),'utf8'),sandbox);
 vm.runInNewContext(compat, sandbox, {filename:'compat.js'});
 vm.runInNewContext(js, sandbox, { filename: "app.js" });
 
@@ -243,6 +255,13 @@ await new Promise((r) => setTimeout(r, 20));
 // Verify Home tab rendering & SVG chart
 assert.match(byId.get("version-warning").textContent, /不一致/);
 assert.equal(byId.get("m-temp").textContent, "35.2 °C");
+assert.equal(byId.get('m-cpu').textContent, '55.7 °C');
+byId.get('plot-cpu').dispatch('click');
+assert.equal(byId.get('cpu-panel').hidden, false);
+assert.equal(byId.get('temp-panel').hidden, true);
+assert.match(byId.get('cpu-svg').innerHTML, /M[\d.]+ [\d.]+h0 L[\d.]+ [\d.]+.*var\(--cpu\)/);
+assert.match(byId.get('chart-meta').textContent, /最近 30 秒 · 3 个采样点/);
+assert.doesNotMatch(byId.get('cpu-svg').innerHTML, /NaN|var\(--wall\)/);
 assert.equal(byId.get("m-curr").textContent, "6500 mA");
 assert.equal(byId.get('m-voltage').textContent, '4.12 V');
 assert.equal(byId.get('m-power').textContent, '26.8 W');
@@ -271,6 +290,9 @@ function assertSaved(entries) {
   const lines = mockFs[confPath].split("\n");
   for (const [key, value] of Object.entries(entries)) assert.ok(lines.includes(`${key}=${value}`), key);
 }
+const tideSwitch = byId.get('cfg-shadow');
+assert.match(html, /id="cfg-shadow" aria-label="潮汐温控"/);
+assert.equal(tideSwitch.checked, false);
 assert.equal(byId.get("cfg-bypass-auto").checked, false);
 assert.equal(byId.get("cfg-game-grace").checked, false);
 assert.equal(byId.get("cfg-bypass-temp-enable").checked, false);
@@ -307,7 +329,18 @@ await new Promise((r) => setTimeout(r, 20));
 assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("CC_BYPASS_THERMAL_WALL=1"));
 assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("WALL_WIRELESS=415"));
 
-assertSaved({PRED_HORIZON_S: '300'});
+assertSaved({PRED_HORIZON_S: '300', THERMAL_SHADOW: '0'});
+tideSwitch.checked = true;
+tideSwitch.dispatch('change');
+assertSaved({THERMAL_SHADOW: '0'});
+byId.get('btn-save-scenes').dispatch('click');
+await new Promise(resolve => setImmediate(resolve));
+assertSaved({THERMAL_SHADOW: '1', DRY_RUN: '0', CHARGE_MODE: 'thermal'});
+tideSwitch.checked = false;
+await sandbox.__CP_UI__.loadInitialConfig();
+assert.equal(tideSwitch.checked, true);
+tideSwitch.checked = false;
+tideSwitch.dispatch('change');
 // Strategy changes are drafts until the single global save.
 byId.get("quick-dry-run").checked = true;
 byId.get("quick-dry-run").dispatch("change");
@@ -322,7 +355,7 @@ await new Promise((r) => setTimeout(r, 20));
 assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("DRY_RUN=1"));
 assert.ok(mockFs["/data/adb/modules/charge_pilot/config.conf"].includes("BYPASS_MANUAL=1"));
 
-assertSaved({ ...sceneDefaults, FUTURE_KEY: "keep=me", MAX_MA_WIRED: "12345", CHARGE_MODE: "cc" });
+assertSaved({ ...sceneDefaults, FUTURE_KEY: "keep=me", MAX_MA_WIRED: "12345", CHARGE_MODE: "cc", THERMAL_SHADOW: '0' });
 
 // Configure both scenes without changing thermal/night limits.
 byId.get("cfg-bypass-temp-enable").checked = true;
@@ -498,9 +531,36 @@ assert.equal(byId.get('version-warning').classList.contains('hidden'), true);
 assert.match(gridText('diag-values'), /守护进程时间：00:07.*22:30–06:20.*夜间上限：1800 mA.*应用已设例外/);
 assert.match(gridText('diag-values'), /有线全局设置：25000 mA.*有线适配上限：22000 mA.*节点回读：22000 mA/);
 assert.match(gridText('diag-thermal'), /90 秒预测：36.1 °C.*温控判定温度：35.7 °C.*预测触发收紧.*本轮步进：-1500 mA/);
+assert.match(gridText('diag-thermal'), /处理器温度：55.7 °C.*thermal_zone8 · 3 个有效/);
 assert.match(gridText('diag-bypass'), /模拟旁路.*开启失败/);
 assert.match(byId.get('diag-limit-note').textContent, /高于/);
 assert.equal(byId.get('hdr-state-pill').textContent, '旁路命令失败');
+if (process.env.CP_PACKAGED_WEBROOT && !/^wiredPilot=1$/m.test(fs.readFileSync(path.join(webroot, '../module.prop'), 'utf8'))) {
+  assert.ok(!byId.has('pilot-panel'));
+  assert.doesNotMatch(js, /tide\.request|tide_pilot_|pilotCommand/);
+  console.log('PASS: packaged WebUI has no pilot controls');
+} else {
+  assert.equal(byId.get('pilot-panel').hidden,true);
+  const pilot = {...fixture,device:'generic',model:'example',hal:{backend:'override',wired_unit:'mA'},wired_readback:22000,tide_pilot_ready:true,ts:Math.floor(Date.now()/1000),pid:314,source:'wired',state:'thermal',running:true,
+    current_valid:true,sample_valid:true,effective_dry_run:false,limit_check:'match',tide_pilot_authorized:false};
+  for (const override of [{ts:1},{effective_dry_run:true},{state:'cc'},{source:'wireless'},{tide_pilot_ready:false},{hal:{wired_unit:'uA'}},{}]) {
+    mockFs[runtime+'status.json'] = JSON.stringify({...pilot,...override});
+    await sandbox.__CP_UI__.pollTelemetry();
+    byId.get('pilot-ok').checked = true;
+    byId.get('pilot-ok').dispatch('change');
+    assert.equal(byId.get('pilot-start').disabled,!!Object.keys(override).length);
+  }
+  byId.get('pilot-start').dispatch('click');
+  await new Promise(setImmediate);
+  assert.equal(mockFs[runtime+'tide.request'],`adaptive-v1 314 ${pilot.ts}\n`);
+  mockFs[runtime+'status.json'] = JSON.stringify({...pilot,tide_pilot_authorized:true,tide_phase:'pilot',target_ma:3000,tide_cap_ma:3000});
+  await sandbox.__CP_UI__.pollTelemetry();
+  assert.match(byId.get('pilot-note').textContent,/3000 mA/);
+  byId.get('pilot-stop').dispatch('click');
+  await new Promise(setImmediate);
+  assert.equal(mockFs[runtime+'tide.request'],'stop\n');
+  console.log('PASS: explicit wired test, stale and dry-run rejection, status and stop');
+}
 const mismatch = {...fixture, running:true, ts:Math.floor(Date.now()/1000), state:'night_cap',
   effective_dry_run:false, limit_result:'ok', current_valid:true, target_ma:500, wired_readback:500000, current_ma:2000, limit_mismatch_samples:3};
 for (const [extra, visible] of [[{},true], [{current_valid:false},false], [{effective_dry_run:true},false], [{limit_mismatch_samples:2},false], [{limit_mismatch_samples:undefined},false]]) {
@@ -521,6 +581,19 @@ for (const extra of [{}, {running:false}, {sample_valid:false}, {ts:1}]) {
     assert.match(gridText('diag-values'), /检测为可写.*未重写.*节点核对：一致.*连续偏高.*未验证/);
     assert.match(gridText('diag-bypass'), /旁路回读核对：未确认.*开启命令成功.*接口无可靠回读/);
   }
+}
+for (const [phase, extra, expected] of [
+  ['warming', {}, /仅观察 · 采样预热/], ['observe', {}, /仅观察 · 不控制电流/],
+  ['control', {}, /模拟限流 · 500 mA/], ['control', {effective_dry_run:true}, /潮汐温控：未确认/],
+  ['control', {sample_valid:false}, /潮汐温控：未确认/], ['gap', {sample_valid:false}, /模拟失联保护 · 500 mA/],
+  ['rebuild', {}, /模拟恢复预热/], ['locked', {}, /保护锁定/], ['yielded', {}, /已让权/],
+  ['constructor', {}, /状态未知/], ['control', {ts:1}, null]
+]) {
+  byId.get('diag-values').children.length = 0;
+  mockFs[runtime+'status.json'] = JSON.stringify({...layers,tide_phase:phase,tide_cap_ma:500,...extra});
+  await sandbox.__CP_UI__.pollTelemetry();
+  if (expected) assert.match(gridText('diag-values'), expected);
+  else assert.doesNotMatch(gridText('diag-values'), /模拟限流/);
 }
 const nxSample = {...layers,device:'NX729J',model:'NX729J',raw_current:-2000000,
   want_bypass:false,applied_bypass:false,sample_valid:true,hal:{...layers.hal,backend:'override',
@@ -600,9 +673,12 @@ assert.ok(diagKey, "diagnostic snapshot file should be exported");
 const diagJson = JSON.parse(mockFs[diagKey]);
 assert.ok(Array.isArray(diagJson.log_tail) && diagJson.log_tail.length > 0, "diagnostic export should include log_tail");
 
+assert.equal(diagJson.warsaw_check, undefined);
 assert.equal(diagJson.versions.match, true);
 assert.equal(diagJson.history.length, 3);
 assert.equal(diagJson.history[0].power_mw, null);
+assert.deepEqual(diagJson.history.map(r=>r.cpu_temp_c), [null,54.1,55.7]);
+assert.equal(diagJson.status.cpu_temp_c, 55.7);
 assert.equal(diagJson.policy_events.length, 2);
 assert.equal(diagJson.status.control_temp_c, 35.7);
 assert.equal(diagJson.policy_events[0].control_temp_c, null);
@@ -622,9 +698,45 @@ await new Promise(r => setTimeout(r, 20));
 const big = JSON.parse(mockFs[Object.keys(mockFs).filter(k => k.startsWith('/sdcard/Download/charge_pilot_diag_')).at(-1)]);
 assert.equal(big.status.fg_pkg, 'com.private.app');
 assert.equal(big.history.length, 120);
+assert.match(big.history_archive, /^charge_pilot_diag_\d+\.csv\.zst$/);
+assert.ok(executedCmds.some(c=>c.includes(big.history_archive+".partial") && c.includes("mv -f")));
+assert.equal(big.config.POLL_SEC,"1");
 assert.equal(big.policy_events.length, 30);
 assert.ok(executedCmds.some(cmd => cmd.includes('.partial')));
 assert.equal(byId.get('diag-include-app').checked, false);
+const countSnapshots = () => Object.keys(mockFs).filter(k => k.startsWith('/sdcard/Download/charge_pilot_diag_')).length;
+for (const [data, source, readback] of [
+  ["1 0 0 0 1 0", "wired", "zero"], ["0 1 ? 500000 0 1", "wireless", "positive"],
+  ["1 0 500000 0 0 1", "changed", "unknown"], ["? ? 0 0 ? ?", "unknown", "unknown"],
+  ["1 1 0 0 1 1", "dual", "unknown"], ["0 0 0 0 0 0", "offline", "unknown"],
+  ["1 0 private 0 1 0", undefined, undefined]]) {
+  byId.get('export-open').dispatch('click');
+  assert.equal(byId.get('diag-warsaw-row').hidden, false);
+  assert.equal(byId.get('diag-warsaw').checked, false);
+  byId.get('diag-warsaw').checked = true;
+  let calls = 0;
+  sandbox.__CP_MOCK_EXEC__ = cmd => {
+    if (cmd !== "sh '/data/adb/modules/charge_pilot/device-catalog.sh' warsaw-check") return mockExec(cmd);
+    ++calls;
+    return {errno:0,stdout:'OS4.0.100.1.XHPCNXM\n'+data.split(' ').join('\n')+'\n.\n'};
+  };
+  byId.get('btn-export-diag').dispatch('click');
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(calls, 1);
+  const report = JSON.parse(mockFs[Object.keys(mockFs).filter(k => k.startsWith('/sdcard/Download/charge_pilot_diag_')).at(-1)]);
+  assert.equal(report.warsaw_check?.source, source);
+  assert.equal(report.warsaw_check?.active_readback, readback);
+  assert.equal(report.unavailable.includes('warsaw_check'), !source);
+}
+console.log('PASS: local-only MCA snapshot distinguishes zero, switching, offline, dual and missing data');
+const beforeArchiveFailure = countSnapshots();
+sandbox.__CP_MOCK_EXEC__ = cmd => cmd.includes('--export-history >') ? {errno:1} : mockExec(cmd);
+byId.get('btn-export-diag').dispatch('click');
+await new Promise(r => setTimeout(r, 20));
+assert.equal(countSnapshots(), beforeArchiveFailure);
+assert.match(byId.get('diag-export-state').textContent, /导出失败/);
+sandbox.__CP_MOCK_EXEC__ = mockExec;
+console.log('PASS: full history sidecar, bounded preview and no success on archive failure');
 mockFs[runtime + 'history.csv'] = oldHistory;
 mockFs[runtime + 'daemon.log'] = oldLog;
 mockFs[runtime + 'status.json'] = JSON.stringify({...fixture, source:'none', state:'unplugged', target_ma:-1});
@@ -640,12 +752,16 @@ await sandbox.__CP_UI__.pollTelemetry();
 assert.ok(byId.get("hdr-state-pill").textContent.includes("心跳超时"), "stale status.json should trigger heartbeat warning");
 assert.ok(byId.get("hdr-state-pill").className.includes("danger"), "stale heartbeat pill should use danger style");
 
+assert.equal(byId.get('m-cpu').textContent, '—');
+assert.equal(byId.get('diag-thermal').children.map(pairText).filter(t => t.startsWith('CPU 温区：')).at(-1), 'CPU 温区：—');
+console.log('PASS: independent CPU live reading, chart, stale status and mixed snapshot');
+
 // A fresh daemon heartbeat must not turn the retained last sample into live measurements.
 mockFs[runtime + "status.json"] = JSON.stringify({ ...paused, state: "sensor_missing", current_valid: true,
   ts: Math.floor(Date.now()/1000), wired_readback: 12000000 });
 await sandbox.__CP_UI__.pollTelemetry();
 assert.equal(byId.get("charge-mark").hidden, true);
-for (const id of ["m-temp", "m-pred", "m-curr", "m-power", "m-voltage", "m-soc", "m-scene", "m-target", "m-wall"]) {
+for (const id of ["m-temp", "m-cpu", "m-pred", "m-curr", "m-power", "m-voltage", "m-soc", "m-scene", "m-target", "m-wall"]) {
   assert.equal(byId.get(id).textContent, "—", id);
 }
 assert.equal(byId.get("btn-manual-charge").disabled, true);
@@ -744,6 +860,32 @@ assert.match(key('records').children[0].textContent,/真旁路：有配置，待
 assert.match(key('policy').textContent,/强制仅观察/);
 assert.equal(mockFs[confPath],unchanged);
 lookup=()=>answer([]);await query();assert.match(key('result').textContent,/未收录/);
+const myron = {...fresh,device:'myron',model:'25102RKBEC',hal:{...fresh.hal,backend:'auto:xiaomi_mca'}};
+for (const [device,model] of sandbox.tideCandidates) {
+  await statusForCompat({...fresh,device,model});
+  assert.equal(key('level').textContent,'本地候选 · 待验证');
+  assert.match(key('policy').textContent,/强制仅观察/);
+  assert.equal(byId.get('btn-manual-charge').disabled,true);
+}
+assert.equal(mockFs[confPath],unchanged);
+console.log(`PASS: ${sandbox.tideCandidates.length} offline identities grant no hardware controls`);
+await statusForCompat(myron);
+await query();
+assert.match(key('level').textContent,/本地候选/);
+assert.match(key('result').textContent,/不代表未上报/);
+assert.match(key('policy').textContent,/强制仅观察/);
+for (const [state, expected] of [['consistent',/连续 3 次/],['source',/USB 在线/],
+    ['conflict',/原值不一致/],['range',/不作为恢复基线/],['invalid',/格式异常/]]) {
+  await statusForCompat({...myron,hal:{...myron.hal,mca_check:state}});
+  assert.match(key('policy').textContent,expected);
+  assert.match(key('policy').textContent,/强制仅观察/);
+  assert.equal(byId.get('btn-manual-charge').disabled,true);
+}
+assert.equal(mockFs[confPath],unchanged);
+console.log('PASS: MCA auto diagnostics are not control grants');
+await statusForCompat({...myron,model:'different'});
+assert.equal(key('level').textContent,'未匹配配置');
+await statusForCompat(fresh);
 for (const bad of [answer([{...row,device:'foreign'}]),answer([{...row,level:3}]),
     answer([{...row,wired:'__proto__'}]),{errno:0,stdout:'{'},{errno:28,stdout:''}]) {
   lookup=()=>bad;await query();assert.match(key('result').textContent,/查询失败/);
@@ -852,6 +994,25 @@ assert.match(await collectPair('none','0',0),/未插电 → 有线：电池侧�
 assert.match(await collectPair('wireless','800000',1),/未插电 → 无线：电池侧原值 0 → 800000/);
 assert.doesNotMatch(JSON.stringify(await previewReport()),/推算倍率|还缺未插电|不能用输入/);
 key('clear').dispatch('click');
+async function wiredProof(scene,status,node,value) {
+  await statusForCompat({...myron,source:scene});
+  key('scene').value=scene;
+  sample=()=>({errno:0,stdout:`usb/online\tro\t${scene==='wired'?1:0}\nwireless/online\tro\t0\nbattery/status\tro\t${status}\n${node}\twbit\t${value}\n.\n`});
+  key('sample').dispatch('click');await tick();
+  return key('evidence').textContent;
+}
+const mca='mca/wired_chg_curr';
+await wiredProof('none','Charging',mca,0);
+assert.match(key('progress').textContent,/不符/);
+await wiredProof('none','Discharging',mca,0);
+assert.match(await wiredProof('wired','Full',mca,7000000),/满电或暂停/);
+assert.match(await wiredProof('wired','Charging','xm/wired_chg_curr',7000000),/缺少同路径/);
+assert.match(await wiredProof('wired','Charging',mca,0),/不能用作恢复基线/);
+assert.match(await wiredProof('wired','Charging',mca,7000000),/0 → 7000000 · 读数有变化/);
+assert.match(await wiredProof('none','Discharging',mca,7000000),/读数未变/);
+assert.doesNotMatch(JSON.stringify(await previewReport()),/有线核对|读数未变/);
+key('clear').dispatch('click');
+console.log('PASS: paired wired paths, charge state, unchanged and zero readings are diagnostic only');
 console.log('PASS: scene pairs require consistent online signals and battery data; local guidance stays private');
 await statusForCompat({...fresh,effective_dry_run:false});assert.equal(key('sample').disabled,true);
 assert.equal(executedCmds.filter(c=>c.includes('lookup ')).length,beforeSampling);
@@ -1010,3 +1171,75 @@ await statusForCompat(fixture);assert.equal(op('card').hidden,true);assert.equal
 assert.equal(byId.get('override-details').hidden,false);
 sandbox.setTimeout=oldSet;sandbox.clearTimeout=oldClear;delete sandbox.ksu;
 console.log('PASS: PJX110 manager busy, timeout, callback cleanup, restart, expiry and other brands');
+
+// Exercise the real history renderer with mixed legacy and current CSV rows.
+{
+  const hist = name => byId.get(`hist-${name}`);
+  hist('select').add = option => hist('select').append(option);
+  const window = {};
+  vm.runInNewContext(historyJs, {window, document: sandbox.document, Option: class {} });
+  const suffixes = ['', ',,off,,,,', 'on,screen,warming,,,,',
+    'on,screen,ready,1750,1.2,0.3,0,50.1', 'on,screen,ready,1800,1.2,0.3,0,51.2',
+    'on,screen,paused,,,,,', 'on,screen,ready,1600,1.2,0.3,1,52.3'];
+  const rows = suffixes.map((extra, i) => `${100+i},38,39,40,1500,2000,50,thermal,wired,6000` +
+    (extra ? `,4000,0,0,observe,${extra}` : ''));
+  let profile;
+  const panel = window.mountHistory({moddir: '/mock', exec: async cmd => {
+    if (cmd.endsWith("'list:0'")) return {stdout: '512,1\n1:2:3,100,106,0,50,50,38,6000,7'};
+    if (cmd.endsWith("'profile'")) return {stdout: `source,scene,from_c,samples,windows,stable,low_ma,high_ma,mean_ma\n${profile}`};
+    if (cmd.endsWith("'profile-reset-confirmed'")) return {stdout: ''};
+    assert.ok(cmd.endsWith("'rows:1:2:3:0:7'"), cmd);
+    return {stdout: rows.join('\n')};
+  }});
+  panel.open();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(hist('detail').hidden, false, hist('status').textContent);
+  hist('compare').dispatch('click');
+  assert.match(hist('point').textContent, /潮汐建议 1.600A（建议可用）.*疑似外部加热/);
+  assert.match(hist('point').textContent, /处理器温度 52.3°C/);
+  const cpuPath = hist('charts').innerHTML.match(/stroke="var\(--cpu\)"[^>]* d="([^"]*)"/)[1];
+  assert.equal(cpuPath.replace(/[^ML]/g, ''), 'MLM');
+  assert.doesNotMatch(hist('charts').innerHTML, /NaN/);
+  const pathData = hist('charts').innerHTML.match(/stroke="var\(--power\)"[^>]* d="([^"]*)"/)[1];
+  assert.equal(pathData.replace(/[^ML]/g, ''), 'MLM', 'paused sample breaks the suggestion line');
+  for (const [index, state] of [[0,'旧记录'], [1,'未启用'], [2,'预热中'], [5,'已暂停']]) {
+    hist('slider').value = index;
+    hist('slider').oninput();
+    assert.ok(hist('point').textContent.includes(`潮汐建议 —（${state}）`));
+    assert.match(hist('point').textContent, /处理器温度 —/);
+  }
+  hist('compare').dispatch('click');
+  assert.doesNotMatch(hist('point').textContent, /潮汐建议/);
+  console.log('PASS: Tide opt-in, legacy samples and comparison gaps');
+
+  const pick = i => { hist('slider').value = i; hist('slider').oninput(); };
+  async function aggregate(data) {
+    profile = data;
+    hist('learn').dispatch('click');
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const good = 'wired,screen,38,915,15,12,1500,2000,1750';
+  hist('compare').dispatch('click');
+  pick(3);
+  assert.equal(hist('reference').hidden, true);
+  for (const bad of [good.replace('wired','wireless'), good.replace('screen','game'),
+      good.replace(',38,',',40,'), good.replace('15,12,','15,11,'), good.replace('15,12,','9,9,'),
+      good.replace('2000','2001'), good.replace('1750',''), good.replace('915','60')]) {
+    await aggregate(bad);
+    assert.equal(hist('reference').hidden, true, bad);
+  }
+  await aggregate(good);
+  assert.match(hist('reference').textContent, /12 个稳定窗均值 1750 mA.*-250 mA/);
+  for (const index of [0,1,2,5,6]) {
+    pick(index);
+    assert.equal(hist('reference').hidden, true);
+  }
+  pick(4);
+  assert.equal(hist('reference').hidden, false);
+  hist('learn-reset').dispatch('click');
+  await new Promise(resolve => setImmediate(resolve));
+  pick(3);
+  assert.equal(hist('reference').textContent, '');
+  assert.match(hist('point').textContent, /潮汐建议 1.750A/);
+  console.log('PASS: local reference requires matching scene, supply, band and stable evidence; reset clears only reference');
+}

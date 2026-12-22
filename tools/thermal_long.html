@@ -1,0 +1,171 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChargePilot-tide · 潮汐 RC.9 · 两小时温控对照</title>
+<style>
+*{box-sizing:border-box}body{background:#0a1421;color:#ebf4ff;font:14px/1.55 system-ui;margin:auto;max-width:800px;padding:13px;font-variant-numeric:tabular-nums}small{color:#74ddce;letter-spacing:1px}h1{font-size:23px;margin:5px 0}p,details{color:#afc4d9;margin:8px 0}nav{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}button,select{max-width:100%;font:inherit;border:1px solid #334d67;border-radius:9px;background:#162539;color:inherit;padding:6px}button[aria-pressed=true]{background:#71dfcb;color:#092036}label{display:inline-block;margin:8px 5px 0 0}section{padding:10px;background:#122236;border-radius:14px;margin:10px 0}svg,input{width:100%;display:block;accent-color:#74ddce}text{font-size:11px;fill:#b5c8da}table{font-size:clamp(10px,2.9vw,13px);width:100%;border-collapse:collapse;text-align:right}td,th{border-bottom:1px solid #2c4154;padding:6px 1px}td:first-child,th:first-child{text-align:left}td:last-child{color:#ff80b5}summary{cursor:pointer}output{display:block;margin:10px 0}body.pic nav,.pic label,.pic input,.pic output,.pic details,.pic .cursor{display:none}
+.scroll{overflow-x:auto}td,th{white-space:nowrap;padding:6px 4px}tr:last-child{font-weight:700}#delta{color:#dbe7f3}#legend{display:flex;gap:5px 15px;flex-wrap:wrap}#note{font-size:13px}.pic #legend{margin-bottom:12px}
+label input{display:inline-block;width:auto;vertical-align:middle}[hidden]{display:none!important}#sensor-note{color:#f3c584}
+#check{border-left:3px solid #f3c584;padding-left:10px;margin:12px 0}#check p{margin:3px 0}#actions{display:flex;flex-wrap:wrap;gap:6px}.pic #actions{display:none}#sensor-opts label{max-width:100%}
+</style><small>CHARGEPILOT-TIDE　/　120 MIN</small><h1>潮汐温控 · RC.9</h1>
+<p>合成模型，非实测。潮汐曲线均假设执行建议，模块不执行潮汐建议。6 Ah，15% 起充，75% 后逐步降流。</p>
+<aside id="check" hidden><strong>高温 · RC.8 → RC.9</strong><p id="results"></p><p id="trade"></p><div id="actions"></div></aside>
+<nav></nav><label>内阻 <select id="r"><option>20</option><option selected>30</option><option>40</option></select> mΩ</label>
+<label>滞后 <select id="lag"><option>4</option><option selected>8</option><option>12</option></select> 秒</label>
+<label id="all-opts"><input type="checkbox" id="all"> 显示全部十二版</label>
+<div id="sensor-opts" hidden><label>传感器条件 <select id="sensor"></select></label>
+<p id="sensor-note"></p></div>
+<section><strong id="scene"></strong><br><label><input type="checkbox" id="zoom"> 放大前 4 分钟</label><p id="delta"></p><p id="legend"></p><div id="plots"></div><input type="range" min="0" max="720" value="120" aria-label="查看时间点"><output></output><div class="scroll"><table></table></div><p id="note"></p></section>
+<details id="game-experiment" hidden><summary>游戏突然升温，提前限流值得吗？</summary>
+<p>独立合成实验，不进入模块和上方曲线。第 300 秒负载从 2 W 增至 5 W，模拟处理器升温触发后，将游戏电流上限从 2 A 暂降到 1.5 A，仍服从更严格的原目标。每行取 9 组均值。</p>
+<div class="scroll"><table id="game-summary"></table></div>
+<p>误报指负载不变，只有模拟处理器读数升高。表中“更热”是相对不触发对照，峰温更高的组数。稳定或缺失读数不触发。游戏压力场景停充后仍有外部发热，不参与上述收益判断。</p></details>
+<details open><summary>如何读图</summary>
+<p>横轴为分钟，温度虚线是温墙，47°C 传感器硬保护独立生效。滞后指传感器时间常数，超墙按模拟电芯温度统计。RC.9 在非游戏息屏时结合最近 40 秒的电流平方和温升预留余热空间，再比较相隔两分钟的温度均值，避免忽略慢升温。它不能校准固定偏差。游戏策略同 RC.8。处理器温度不参与图中的建议。图表每 10 秒取一点并保留最后一秒，放大不改变下表的两小时逐秒统计。独立验证与加压测试把模拟电芯热容从 110 改为 100 J/K，算法不读取该参数。电量为该秒结束值，满电后模拟电流为零。目标变更不等于硬件写入；总变动是相邻秒电流差绝对值之和。</p>
+<p>潮汐曲线假设按建议收紧上限，预热或暂停时沿用原目标。真实模块只记录建议，不执行。惯性版用温升趋势修正余量，连续负热流作为外部加热提示。它不能分辨游戏、环境与测量误差。模型不含原厂降频、散热保护和真实充电协议，不可据此设置手机上限。</p><p>额外变动从总变动中扣除从首点升到峰值、再降到末点的最短路径。满电时间为分:秒。</p></details>
+<details><summary>综合分怎么算？</summary>
+<p>仅用于相同条件的模型对照，不是手机安全评级。温控 50 分：峰值超墙每 1°C 扣 12.5 分（最多扣 25），再按超墙时间占比扣最多 25 分。速度 30 分：末电量、两小时平均电量分别按 15%–100% 映射为 0–15 分。平稳 20 分：每 1 A 额外变动扣 1 分，最低 0 分。</p>
+<p>出现硬停充或模拟电芯达到 47°C 不评分。温墙下的峰温差不扣分，仍需单独看峰值和剩余余量。原策略为同次编译的日常策略，非旧发布包。</p></details>
+<script>
+const games=/*GAME*/null;
+const data=/*DATA*/null;
+const sensors=/*SENSORS*/null;
+const names=['idle','game','hot','stress','cooler','burst','screen'], labels=['息屏','游戏','高温','压力','散热器','负载突变','亮屏'];
+const env=['25°C · 0.7 W','27°C · 3 W','35°C · 0.9 W','35°C · 4.5 W','30°C · 第 5–13 分钟加强散热','28°C · 第 5–13 分钟从 2 升至 5 W','25°C · 1.5 W'];
+const versions=['原策略','预调','自适应','惯性','RC.2','RC.3','RC.4','RC.5','RC.6','RC.7','RC.8','RC.9'],colors=['#ffad70','#83afff','#ce9cff','#f4e391','#8eb8c6','#bccefb','#f0b7ff','#e2cc81','#90baff','#d7968d','#70efd0','#ff80b5'];
+const $=q=>document.querySelector(q),last=()=>$('#zoom').checked?24:720,x=i=>38+333*i/last();
+const probes=new Map(),entries=Object.entries(sensors||{});
+const standard={nominal:'无附加误差',low:'少报 0.1°C',high:'多报 0.1°C',noise1:'抖动 1',noise2:'抖动 2',noise3:'抖动 3',noise4:'抖动 4',mixed1:'少报＋抖动 1',mixed2:'少报＋抖动 2'};
+for(const [key] of entries){
+ const [id,r,lag]=key.split('-');
+ if(!probes.has(id)){
+  const match=id.match(/^(?:(hot|game|burst)_)?low(\d+)_(seed|test|lag|bias|range|inertia)(\d+)$/);
+  const scene=match && match[1];
+  const suite=match && {seed:'RC.4 回归',test:'RC.5 回归',lag:'RC.6 回归',bias:'RC.7 回归',range:'RC.8 回归',inertia:match[2]==='4'?'加压测试':'独立验证'}[match[3]];
+  const label=match?`${suite} −0.${match[2]}°C · ${+match[4]?'抖动 '+match[4]:'无抖动'}`:standard[id];
+  probes.set(id,{scene:scene||'hot',label,lags:new Set(),resistances:new Set()});
+ }
+ probes.get(id).lags.add(+lag);
+ probes.get(id).resistances.add(+r);
+}
+let mode=2,runs,selected;
+function scene(i,key=''){
+ mode=i;
+ const select=$('#sensor'),[id,r,lag]=key.split('-');
+ select.replaceChildren(new Option('标准对照',''));
+ for(const [value,p] of probes)if(p.scene===names[mode])select.add(new Option(p.label,value));
+ select.value=id;
+ $('#sensor-opts').hidden=select.length===1 || document.body.classList.contains('pic');
+ draw(lag,r);
+}
+function shortcut(id,title,key){
+ const b=document.createElement('button');
+ b.id=id;b.textContent=title;b.onclick=()=>scene(2,key);
+ $('#actions').append(b);
+}
+const prior='hot_low3_range9973-45-65';
+const pairs=entries.map(([k,g])=>[k,...g.slice(-2).map(r=>r.stats)]);
+const old=pairs.filter(([k])=>k.includes('_range'));
+const checks=pairs.filter(([k])=>k.includes('_inertia'));
+const above=(list,i)=>list.filter(g=>g[i][1]>0).length;
+const totals=(list,i)=>list.reduce((n,g)=>n+g[i][1],0);
+const line=list=>`${list.length} 组，超墙 ${above(list,1)} → ${above(list,2)} 组，合计 ${totals(list,1)} → ${totals(list,2)} 秒。`;
+const normal=list=>list.filter(([k])=>!k.startsWith('hot_low4_'));
+const stress=list=>list.filter(([k])=>k.startsWith('hot_low4_'));
+const added=list=>list.filter(([,a,b])=>!a[1] && b[1]);
+if(old.length){
+ $('#results').textContent=`旧集少报 0.2–0.3°C：${line(normal(old))}旧集加压 0.4°C：${line(stress(old))}其中新增 ${added(old).length} 组。`;
+ shortcut('prior','65 秒滞后',prior);
+ shortcut('old1','旧例 · 速度','hot_low3_range0-30-11');
+ shortcut('old2','旧例 · 余热','hot_low4_range0-30-56');
+ shortcut('old3','旧集最长超墙',old.reduce((a,b)=>a[2][1]>=b[2][1]?a:b)[0]);
+}
+if(checks.length){
+ const worse=added(checks);
+ const worst=(f,list=checks)=>list.reduce((a,b)=>f(a)>=f(b)?a:b)[0];
+ const cost=([,a,b])=>a[2]-b[2];
+ const avg=(i,j)=>(checks.reduce((v,g)=>v+g[i][j],0)/checks.length).toFixed(2);
+ const edge=worst(g=>g[2][0],normal(checks)),duration=worst(g=>g[2][1]);
+ const peak=sensors[edge][sensors[edge].length-1].stats[0];
+ $('#results').textContent+=`新集热容 100 J/K。独立验证（少报 0.2–0.3°C）${line(normal(checks))}加压测试（少报 0.4°C）${line(stress(checks))}`;
+ $('#results').textContent+=`独立验证最高 ${peak.toFixed(4)}°C，读数粒度为 0.1°C，不代表实机安全。`;
+ $('#trade').textContent=`新集共 ${checks.length} 组，新增超墙 ${worse.length} 组。平均末电量 ${avg(1,2)}% → ${avg(2,2)}%，${checks.filter(g=>cost(g)>1).length} 组下降超过 1 个百分点。平均目标变更 ${avg(1,5)} → ${avg(2,5)} 次，但 ${checks.filter(([,a,b])=>b[5]>a[5]).length} 组变更更多。平均电流总变动 ${avg(1,6)} → ${avg(2,6)} A。`;
+ shortcut('edge','独立验证最高峰',edge);
+ shortcut('worst','新集最高峰',worst(g=>g[2][0]));
+ shortcut('duration',worse.some(([k])=>k===duration)?'最长超墙 · 新增':'最长超墙',duration);
+ shortcut('loss','末电量降幅最大',worst(cost));
+ worse.filter(([k])=>k!==duration).sort((a,b)=>b[2][1]-a[2][1]).slice(0,3).forEach(([k],i)=>shortcut('new'+i,'新增超墙 '+(i+1),k));
+}
+if(games){
+ const label=(scene,proxy)=>scene==='game'?'持续游戏误报':scene==='stress'?'压力误报':proxy==='track'?'负载突变':'读数延迟 30 秒';
+ $('#game-summary').innerHTML='<tr><th>实验</th><th>限时 s</th><th>峰温 °C</th><th>超墙 s</th><th>末电量 %</th><th>更热</th></tr>'+
+   games.map(([scene,proxy,hold,peak,over,end,,,hot])=>`<tr><td>${label(scene,proxy)}</td><td>${hold}</td><td>${peak.toFixed(4)}</td><td>${over.toFixed(1)}</td><td>${end.toFixed(2)}</td><td>${hot}/9</td></tr>`).join('');
+ $('#game-experiment').hidden=false;
+}
+$('#check').hidden=!$('#actions').childElementCount;
+const pic=location.hash==='#pic';
+if(pic){document.body.className='pic';$('#zoom').checked=true;}
+$('nav').innerHTML=labels.map(n=>`<button>${n}</button>`).join('');
+function plot(k){
+ const charts=runs.map(r=>r.chart.slice(0,last()+1)),wall=runs[0].wall;
+ const vals=charts.flatMap(points=>points.map(p=>p[k]));
+ const lo=k?0:Math.floor(Math.min(wall,...vals)-.5),hi=k===2?($('#zoom').checked?35:100):k===1?(Math.max(...vals)<=2?2.2:12.5):Math.ceil(Math.max(wall,...vals)+.5);
+ const y=n=>132-107*(n-lo)/(hi-lo);
+ let s=`<text x="4" y="14">${['电池温度 °C','响应电流 A','电量 %'][k]}</text><text x="371" y="14" text-anchor="end">${k?'分钟':'温墙 '+wall+'°C'}</text>`;
+ for(let i=0;i<=4;i++){
+  const v=lo+(hi-lo)*i/4,h=y(v),a=x(last()*i/4);
+  s+=`<path d="M38 ${h}H371 M${a} 25V132" stroke="#2c4159"/><text x="34" y="${h+4}" text-anchor="end">${v.toFixed(1)}</text><text x="${a}" y="148" text-anchor="middle">${i*last()/24}</text>`;
+ }
+ if(!k)s+=`<path d="M38 ${y(wall)}H371" stroke="#ff7a9d" stroke-dasharray="4 3"/>`;
+ charts.forEach((points,j)=>s+=`<polyline fill="none" stroke="${colors[selected[j]]}" stroke-width="${selected[j]===11?2.5:selected[j]===10?2:1.5}" points="${points.map((p,i)=>x(i).toFixed(2)+','+y(p[k]).toFixed(2)).join(' ')}"/>`);
+ return `<svg viewBox="0 0 389 159">${s}<path class="cursor" stroke="#daeafa" d="M0 25V132"/></svg>`;
+}
+function point(){
+ const i=+$('input[type=range]').value,t=Math.min(i*10,7199);
+ document.querySelectorAll('.cursor').forEach(c=>c.setAttribute('transform',`translate(${x(i)} 0)`));
+ $('output').innerHTML=`${Math.floor(t/60)} 分 ${t%60} 秒 ${runs[runs.length-1].chart[i][3]?'· RC.9 提示疑似外部加热':''}`+runs.map((r,j)=>{
+ const [v,a,q]=r.chart[i];return `<br><span style="color:${colors[selected[j]]}">${versions[selected[j]]}　${v.toFixed(2)}°C　${a.toFixed(2)} A　${q.toFixed(1)}%</span>`}).join('');
+}
+function setOptions(select,values,requested){
+ const options=[...values].sort((a,b)=>a-b),old=+(requested||select.value);
+ if([...select.options].map(o=>o.value).join()!==options.join())select.replaceChildren(...options.map(v=>new Option(v,v)));
+ select.value=options.reduce((a,b)=>Math.abs(a-old)<=Math.abs(b-old)?a:b);
+}
+function draw(requestedLag,requestedR){
+ const probe=$('#sensor').value, lag=$('#lag');
+ $('#all-opts').hidden=!!probe;
+ setOptions(lag,probe?probes.get(probe).lags:[4,8,12],requestedLag);
+ setOptions($('#r'),probe?probes.get(probe).resistances:[20,30,40],requestedR);
+ const name=probe||names[mode], source=probe?sensors:data;
+ const group=source[`${name}-${$('#r').value}-${lag.value}`];
+ selected=probe||$('#all').checked?group.map((_,i)=>versions.length-group.length+i):[0,10,11];
+ runs=probe?group:selected.map(j=>group[j]);
+ if(!$('#sensor-opts').hidden){
+  const pool=Object.entries(source).filter(([k])=>k.startsWith(name+'-')).map(([,g])=>g[g.length-1].stats);
+  const risk=`RC.9：${pool.length} 组中 ${pool.filter(s=>s[1]>0).length} 组超墙，最高 ${Math.max(...pool.map(s=>s[0])).toFixed(4)}°C。`;
+  $('#sensor-note').textContent=risk+(probe?'各版使用相同偏差条件。带抖动时每秒取 −0.1、0 或 +0.1°C。':'可切换误差和滞后条件；模拟余量不是实机安全保证。');
+ }
+ $('input[type=range]').max=last();
+ const current=runs[runs.length-1],previous=runs[runs.length-2];
+ const delta=i=>{const v=current.stats[i]-previous.stats[i];return Math.abs(v)<.005?'0.00':(v>0?'+':'')+v.toFixed(2)};
+ $('#delta').textContent=($('#zoom').checked?'前 4 分钟曲线 · ':'')+`两小时 RC.9 相对 RC.8：峰温 ${delta(0)}°C，末电量 ${delta(2)} 个百分点，电流总变动 ${delta(6)} A。`;
+ $('#legend').innerHTML=selected.map(j=>`<span style="color:${colors[j]}">━ ${versions[j]}</span>`).join('');
+ document.querySelectorAll('nav button').forEach((b,i)=>b.setAttribute('aria-pressed',mode===i));
+ $('#scene').textContent=`${labels[mode]} · ${env[mode]} · ${probe.includes('_inertia')?100:110} J/K · ${$('#r').value} mΩ · 滞后 ${lag.value} 秒`+(probe?' · '+$('#sensor').selectedOptions[0].text:'');$('#plots').innerHTML=[0,1,2].map(plot).join('');
+ const metrics = ['峰值 °C','超墙秒数','末电量 %','满电用时','停充秒数','目标变更','总变动 A','热提示秒数','额外变动 A','平均电量 %','综合分'];
+ function format(v,i) {
+  if (v===null) return '不评分';
+  if (i===3) return v?Math.floor(v/60)+':'+String(v%60).padStart(2,'0'):'未满';
+  return v.toFixed([4,0,2,0,0,0,2,0,2,2,2][i]);
+ }
+ $('section table').innerHTML='<tr><th>两小时</th>'+selected.map(j=>`<th>${versions[j]}</th>`).join('')+'</tr>'+
+   metrics.map((name,i)=>`<tr><td>${name}</td>`+runs.map(r=>`<td>${format(r.stats[i],i)}</td>`).join('')+'</tr>').join('');
+ const margin=current.wall-current.stats[0];
+ $('#note').textContent=mode===3?'停充后高热负载仍持续。模型极值不是安全温度，压力场景不参与评分。':
+   `RC.9 模拟电芯峰温${margin===0?'达到温墙':(margin>0?'低于温墙 ':'超过温墙 ')+Math.abs(margin).toFixed(4)+'°C'}。`+
+   (mode===1||mode===5?'持续外热可能使单靠限流无法守住温墙。':'温控、速度和平稳性须分别查看。');
+ point();
+}
+document.querySelectorAll('nav button').forEach((b,i)=>b.onclick=()=>scene(i));
+for(const el of ['#sensor','#all','#r','#lag','#zoom'])$(el).onchange=()=>draw();
+$('input[type=range]').oninput=point;
+scene(2,pic && sensors && sensors[prior]?prior:'');
+</script></html>

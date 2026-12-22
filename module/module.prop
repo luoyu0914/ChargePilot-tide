@@ -1,7 +1,7 @@
 id=charge_pilot
 name=ChargePilot-tide
-version=v1.4.0
-versionCode=135
+version=v1.5.0
+versionCode=148
 author=玖清雨「软件cccodroid+gpt-6.3-astra」
 description=预测温控、应用策略、夜间慢充与电量保护。小米 MCA / 一加 PJX110（一加原生控制为实验功能，默认关闭，实机效果待验证）。
 updateJson=https://raw.githubusercontent.com/luoyu0914/ChargePilot-tide/main/update.json

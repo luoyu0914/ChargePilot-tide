@@ -79,6 +79,36 @@ case "${1:-}" in
     done
     vendor_readings
     printf '.\n' ;;
+  warsaw-check)
+    # Local export only. Never include these fields in the catalog sample.
+    [ "$#" = 1 ] || exit 2
+    sys=${CP_SYSFS_ROOT:-}/sys
+    if [ -n "${CP_SYSFS_ROOT:-}" ]; then
+      firmware=$(head -n 1 "$CP_SYSFS_ROOT/mock_firmware" 2>/dev/null || :)
+    else
+      [ "$(getprop ro.product.device)" = warsaw ] && [ "$(getprop ro.product.model)" = M332BF ] || exit 3
+      firmware=$(getprop ro.build.version.incremental)
+    fi
+    case "$firmware" in OS[0-9]*.*) ;; *) exit 3;; esac
+    case "$firmware" in *[!A-Z0-9.]* ) exit 3;; esac
+    [ "${#firmware}" -le 64 ] || exit 3
+    number() {
+      value=''
+      { IFS= read -r value < "$1" || :; } 2>/dev/null
+      case "$value" in ''|*[!0-9]*) value='?';; esac
+      [ "${#value}" -le 10 ] || value='?'
+      printf '%s\n' "$value"
+    }
+    supply() {
+      number "$sys/class/power_supply/usb/online"
+      number "$sys/class/power_supply/wireless/online"
+    }
+    printf '%s\n' "$firmware"
+    supply
+    number "$sys/devices/platform/soc/soc:mca_charger_thermal/wired_chg_curr"
+    number "$sys/devices/platform/soc/soc:mca_charger_thermal/wireless_chg_curr"
+    supply
+    printf '.\n' ;;
   oplus-extra)
     # Local diagnostic panel only; never part of an upload. No directory scans.
     [ "$#" = 1 ] || exit 2

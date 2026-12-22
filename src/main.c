@@ -6,6 +6,11 @@
 #include "app_policy.h"
 #include "app_activity.h"
 #include "telemetry.h"
+#include "history.h"
+#include "shadow.h"
+#ifdef CP_TIDE_FIXTURE
+#include "../tools/thermal_daemon.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +22,13 @@
 #include <unistd.h>
 
 
+
+#ifdef CP_WIRED_PILOT
+#ifdef CP_TIDE_FIXTURE
+#error "The pilot must never include synthetic grants"
+#endif
+#include "tide_pilot.h"
+#endif
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -123,9 +135,9 @@ static int acquire_pid_lock(const char *pid_path) {
     return fd;
 }
 
-static void sleep_interruptible(int sec) {
+static void sleep_interruptible(double sec) {
     if (sec <= 0 || g_stop) return;
-    struct timespec req = {(time_t)sec, 0};
+    struct timespec req = {(time_t)sec, (long)((sec - (time_t)sec) * 1e9)};
     struct timespec rem = {0, 0};
     while (!g_stop) {
         if (nanosleep(&req, &rem) == 0) break;
@@ -141,13 +153,15 @@ static void sleep_interruptible(int sec) {
 static void usage(const char *prog) {
     fprintf(stderr,
             "ChargePilot-tide daemon v%s\n"
-            "Usage: %s [--moddir DIR] [--sysfs-root DIR] [--once] [--probe-only] [--version]\n",
+            "Usage: %s [--moddir DIR] [--sysfs-root DIR] [--once] [--probe-only] [--export-history] [--history QUERY] [--version]\n",
             CP_VERSION, prog);
 }
 
 int main(int argc, char **argv) {
     const char *moddir = "/data/adb/modules/charge_pilot";
     const char *sysfs_override = NULL;
+    const char *query = NULL;
+    bool export_history = false;
     bool run_once = false;
     bool probe_only = false;
 
@@ -156,18 +170,37 @@ int main(int argc, char **argv) {
             moddir = argv[++i];
         } else if (strcmp(argv[i], "--sysfs-root") == 0 && i + 1 < argc) {
             sysfs_override = argv[++i];
+        } else if (!strcmp(argv[i], "--history")) {
+            if (++i >= argc) return 2;
+            query = argv[i];
+        } else if (!strcmp(argv[i], "--export-history")) {
+            export_history = true;
         } else if (strcmp(argv[i], "--once") == 0) {
             run_once = true;
         } else if (strcmp(argv[i], "--probe-only") == 0) {
             probe_only = true;
         } else if (strcmp(argv[i], "--version") == 0) {
-            printf("ChargePilot-tide %s\n", CP_VERSION);
+#if defined(CP_PILOT_TEST) || defined(CP_TIDE_FIXTURE) || defined(OP_TEST_DRIVER) || defined(CP_LIMIT_TEST)
+            puts("ChargePilot-tide " CP_VERSION " [test]");
+#elif defined(CP_WIRED_PILOT)
+            puts("ChargePilot-tide " CP_VERSION " [wired-pilot]");
+#else
+            puts("ChargePilot-tide " CP_VERSION);
+#endif
             return 0;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
         }
     }
+
+#ifdef CP_TIDE_FIXTURE
+    if (!sysfs_override || *sysfs_override != '/' || !sysfs_override[1] || strcmp(moddir, sysfs_override)) return 2;
+    tide_trial_t trial = {0};
+    unsigned generation = 1;
+#endif
+    if (query) return history_command(moddir, query);
+    if (export_history) return history_export(moddir);
 
     cp_config_t cfg;
     config_init_defaults(&cfg);
@@ -193,6 +226,9 @@ int main(int argc, char **argv) {
     hal_init(&hal, moddir, sysfs_override);
     hal_probe(&hal, &cfg);
 
+#ifdef CP_TIDE_FIXTURE
+    if (!fixture_ready(&hal)) return 2;
+#endif
     if (probe_only) {
         sensor_snapshot_t sens;
         hal_read_sensors(&hal, &sens);
@@ -202,6 +238,7 @@ int main(int argc, char **argv) {
 
     cp_telemetry_t tel;
     telemetry_init(&tel, moddir);
+    cp_shadow_t shadow = {0};
 
     int lock_fd = acquire_pid_lock(pid_path);
     if (lock_fd < 0) {
@@ -209,6 +246,23 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+#ifdef CP_WIRED_PILOT
+    tide_pilot_t pilot = {0};
+    snprintf(pilot.request,sizeof(pilot.request),"%s/runtime/tide.request",moddir);
+    snprintf(pilot.claimed,sizeof(pilot.claimed),"%s/runtime/tide.processing",moddir);
+    snprintf(pilot.consent,sizeof(pilot.consent),"%s/runtime/tide.adaptive",moddir);
+
+    tel.pilot_device = !run_once && pilot_device(&hal);
+    if (tel.pilot_device) {
+        /* Process a pending revoke even if the daemon died before consuming it. */
+        if (file_exists(pilot.claimed)) {
+            unlink(pilot.consent);
+            unlink(pilot.claimed);
+        }
+        if (pilot_take(&pilot) < 0) unlink(pilot.consent);
+        tel.pilot_authorized = pilot_consent(&pilot,&hal,false);
+    }
+#endif
     char request_path[CP_MAX_PATH], claimed_path[CP_MAX_PATH];
     snprintf(request_path, sizeof(request_path), "%s/runtime/charge.request", moddir);
     snprintf(claimed_path, sizeof(claimed_path), "%s/runtime/charge.processing", moddir);
@@ -254,6 +308,14 @@ int main(int argc, char **argv) {
     engine_init(&engine);
 
     hal_load_limits(&hal);
+#ifdef CP_TIDE_FIXTURE
+    if (hal.restore_pending && !cfg.dry_run) {
+        sensor_snapshot_t start;
+        tide_grant_t grant;
+        if (hal_read_source(&hal, &start) || !fixture_admitted(&hal, &cfg, start.src, generation, &grant) ||
+            !hal_fixture_resume(&hal, start.src)) return 2;
+    }
+#endif
     bool auto_dry_run = hal.boot_unavailable || !hal_has_writable_control(&hal);
     telemetry_log(&tel, "INFO",
                   "ChargePilot-tide v%s started (device=%s backend=%s caps=0x%x dry_run=%d auto_dry_run=%d)",
@@ -330,6 +392,15 @@ int main(int argc, char **argv) {
             if (!hal.restore_pending) retries = 0;
         }
         bool effective_dry_run = (cfg.dry_run != 0) || auto_dry_run;
+        tel.tide_phase = NULL;
+        tel.tide_cap_ma = 0;
+#ifdef CP_TIDE_FIXTURE
+        if (!fixture_ready(&hal)) break;
+        if (reloaded || want_reprobe || entering_dry) {
+            trial = (tide_trial_t){0};
+            ++generation;
+        }
+#endif
         if (entering_dry) telemetry_log(&tel, "INFO", "entered Dry-Run mode");
         prev_effective_dry_run = effective_dry_run;
         if (effective_dry_run) {
@@ -339,6 +410,19 @@ int main(int argc, char **argv) {
 
         charge_action_t request = take_charge_request(request_path, claimed_path);
         double now_s = scene_monotonic_sec();
+#ifdef CP_WIRED_PILOT
+        int pilot_action = tel.pilot_device ? pilot_take(&pilot) : 0;
+        if (pilot_action < 0) {
+            if (unlink(pilot.consent) && errno != ENOENT)
+                telemetry_log(&tel,"ERROR","wired consent removal failed");
+            tel.pilot_authorized = pilot_consent(&pilot,&hal,false);
+        }
+        if (tel.pilot_device && want_reprobe) tel.pilot_authorized = pilot_consent(&pilot,&hal,false);
+        if (reloaded || want_reprobe || effective_dry_run || pilot_action < 0) {
+            pilot_end(&pilot,&tel);
+            pilot_action = 0;
+        }
+#endif
         sensor_snapshot_t sens;
         int source_rc = hal_read_source(&hal, &sens);
         /* Keep the original plug detection cadence. When steadily unplugged,
@@ -368,8 +452,18 @@ int main(int argc, char **argv) {
             session_unplug_since_s = -1.0;
             /* An invalid sample is not an unplug event. Keep the session latches
              * and last applied controls until a valid sample lets us arbitrate. */
+#ifdef CP_WIRED_PILOT
+            if (pilot.cap) pilot.state.reserve.gap = true;
+#endif
             if (!sample_failed) telemetry_log(&tel, "WARN", "sensor read failed; retaining charging session");
+#ifdef CP_TIDE_FIXTURE
+            if (!source_rc && !effective_dry_run && !g_stop && trial.lease.source == sens.src) {
+                engine_input_t missing = {.src=sens.src, .now_s=now_s, .charge_request=request};
+                fixture_step(&trial, generation, &hal, &cfg, &tel, &sens, &missing, NULL);
+            }
+#endif
             sample_failed = true;
+            shadow = (cp_shadow_t){0};
             engine.game_grace = (game_grace_t){0};
             predictor_reset(&engine.predictor);
             engine_decision_t unavailable = last_dec;
@@ -536,7 +630,37 @@ int main(int argc, char **argv) {
             op_control_release(&hal);
             auto_dry_run=effective_dry_run=true;
         }
-        hal_apply_decision(&hal, effective, &sens, &dec, now_s, effective_dry_run);
+        bool handled = false;
+#ifdef CP_TIDE_FIXTURE
+        if (!plugged || (trial.lease.generation && trial.lease.source != sens.src)) trial = (tide_trial_t){0};
+        if (plugged && !effective_dry_run) {
+            if ((g_stop || profile_read_failed || in.now_s-now_s > 5) &&
+                !dec.want_charge_stop && dec.state != ARB_HARD_CUTOFF) {
+                handled = true;
+                tel.tide_phase = "locked";
+            }
+            else handled = fixture_step(&trial, generation, &hal, decision_cfg, &tel, &sens, &in, &dec);
+        }
+#endif
+#ifdef CP_WIRED_PILOT
+        bool adapting = pilot_prepare(&pilot,&tel,pilot_action,&hal,decision_cfg,&sens,&in,&dec,
+            effective_dry_run || profile_read_failed || g_stop || in.now_s-now_s > 5);
+#endif
+        if (!handled) {
+            int rc = hal_apply_decision(&hal, effective, &sens, &dec, now_s, effective_dry_run);
+#ifdef CP_WIRED_PILOT
+            tel.pilot_ready = tel.pilot_device && !effective_dry_run && !rc && sens.src == CHG_SRC_WIRED &&
+                dec.state == ARB_THERMAL && !dec.want_bypass && !dec.want_charge_stop &&
+                hal.limit_confirmed && hal.applied_wired_ma > 1000 && hal.applied_wired_ma == dec.target_ma &&
+                sens.wired_readback == hal.applied_wired_ma*(hal.wired_unit_ua ? 1000L : 1L) &&
+                sens.current_valid && sens.charge_ma > 0 && !strcmp(sens.status,"Charging") &&
+                sens.temp_deci_c >= 100 && sens.temp_deci_c < dec.active_wall_deci_c &&
+                pilot_channel(&hal,decision_cfg) && pilot_online(&hal);
+            if (adapting) pilot_confirm(&pilot,&tel,&hal,&dec,in.now_s,rc);
+#else
+            (void)rc;
+#endif
+        }
         if (!effective_dry_run && !hal.limit_unconfirmed && !dec.want_charge_stop && dec.state != ARB_HARD_CUTOFF &&
             (hal.boot_unavailable || hal.restore_yielded || hal.lease_blocked) && hal.touched_hardware)
             hal_restore_defaults(&hal, false);
@@ -559,11 +683,26 @@ int main(int argc, char **argv) {
             dec.state = ARB_BYPASS_RETRY; /* Keep the request; HAL retries next poll. */
         }
 
+        /* CPU telemetry is sampled after arbitration and hardware control. */
+        cpu_temp_sample(&tel.cpu, hal.sysfs_root, now_s, want_reprobe);
+        if (plugged || last_sens.src != CHG_SRC_NONE || (sens.current_valid && session_unplug_since_s < 0) || run_once) {
+            const char *control = hal.restore_yielded ? "yielded" :
+                (hal.switch_pending || hal.lease_blocked || hal.restore_pending) ? "pending" :
+                (cfg.dry_run || auto_dry_run) ? "observe" : "active";
+            /* Advisory only. The HAL has already consumed the real decision. */
+            if (reloaded || want_reprobe) shadow = (cp_shadow_t){0};
+            char extra[112];
+            shadow_sample(&shadow, cfg.thermal_shadow, &in, &dec, decision_cfg->min_safe_ma,
+                          sens.current_valid && !profile_read_failed && !hal.limit_unconfirmed &&
+                          !hal.applied_stop && !hal.applied_bypass && !hal.boot_unavailable &&
+                          !strcmp(control, effective_dry_run ? "observe" : "active"), extra);
+            if (cfg.thermal_shadow && !tel.tide_phase) {
+                tel.tide_phase = shadow.observer.ready ? "observe" : shadow.tick ? "warming" : "paused";
+            }
+            telemetry_append_history(&tel, &sens, &dec, control, extra);
+        }
         int written = telemetry_write_status(&tel, true, auto_dry_run, &cfg, effective, &hal, &sens, &dec, scr, fg_pkg);
         last_full_s = written == 0 ? now_s : -1000.0;
-        if (plugged || (sens.current_valid && session_unplug_since_s < 0) || run_once) {
-            telemetry_append_history(&tel, &sens, &dec);
-        }
 
         last_sens = sens;
         last_dec = dec;
@@ -577,7 +716,11 @@ int main(int argc, char **argv) {
         if (engine.game_grace.target_ma && wait_s > 3) wait_s = 3;
         if (dec.state == ARB_BYPASS_RETRY && wait_s > 3) wait_s = 3;
         if ((session_unplug_since_s >= 0.0 || dec.game_grace_sec > 0) && wait_s > 1) wait_s = 1;
-        sleep_interruptible(wait_s);
+        if (plugged) {
+            /* Include probe and storage time; never burst to fill missed samples. */
+            double remaining = 1.0 - (scene_monotonic_sec() - now_s);
+            sleep_interruptible(remaining > 0.0 && remaining <= 1.0 ? remaining : 1.0);
+        } else sleep_interruptible(wait_s);
     }
 
     /* A pending generic release in observation mode is not permission to retry. */

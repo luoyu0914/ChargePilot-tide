@@ -1,0 +1,145 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>潮汐 · 动态负载与断采仿真</title>
+<style>
+*{box-sizing:border-box}body{background:#0b1522;color:#eef5ff;margin:auto;max-width:760px;padding:15px;font:14px/1.55 system-ui;font-variant-numeric:tabular-nums}
+h1{font-size:24px;line-height:1.35;margin:5px 0}h2{font-size:16px;margin:0 0 6px}p{margin:6px 0;color:#bacbdf}
+small,.mint{color:#6ae5ce}.gold{color:#ffbe76}.blue{color:#95baff}.pink{color:#ff8fa1}small{letter-spacing:1px}
+article,section{background:#132437;border:1px solid #20384d;border-radius:14px;padding:12px;margin:12px 0}
+nav,#legend,header{display:flex;flex-wrap:wrap;gap:6px 12px}nav{margin:12px 0}button,select{font:inherit;max-width:100%;padding:6px;border:1px solid #456078;background:#192f45;color:inherit;border-radius:8px}
+button{cursor:pointer}label{max-width:100%}select{display:block;margin-top:3px}header{align-items:end}button:hover,button:focus{border-color:#6ae5ce}
+svg,input{display:block;width:100%;accent-color:#6ae5ce}svg{margin:8px auto}text{font:11px system-ui;fill:#b8cee2}input{margin:6px 0}
+output{display:block;background:#0b192a;padding:8px;border-radius:8px}#events{margin-top:12px}#message{border-left:3px solid #ffbe76;padding-left:10px;margin:12px 0}
+table{width:100%;border-collapse:collapse;font-size:clamp(11px,3vw,14px);text-align:right}td,th{padding:5px 2px;border-bottom:1px solid #284156}td:first-child,th:first-child{text-align:left}td:last-child{color:#6ae5ce}
+summary{cursor:pointer}.pic nav,.pic header,.pic details,.pic input,.pic #events,.pic output,.pic .cursor{display:none}
+</style>
+<small>CHARGEPILOT-TIDE　/　RC.10 离线实验</small>
+<h1>动态负载与采样中断</h1>
+<p>720 条两小时合成轨迹 · 非实测。沿用 RC.9 算法，潮汐线是假设执行建议的结果。模块实际只记录建议。</p>
+<nav><button id="example">断采后升温</button><button id="pulse">短时负载</button><button id="ramp">缓慢升温</button><button id="game">游戏突变</button><button id="stress">停充后外热</button></nav>
+<header>
+<label>热负载<select id="profile"></select></label>
+<label>热容 J/K<select id="cap"><option>85</option><option>110</option><option>140</option></select></label>
+<label>内阻 mΩ<select id="r"><option>24</option><option>42</option></select></label>
+<label>滞后 s<select id="lag"><option>12</option><option>48</option></select></label>
+<label>采样<select id="clock"></select></label><label>时间范围<select id="window"></select></label>
+</header>
+<section>
+<h2 id="scene"></h2><p id="message"></p>
+<div id="legend"><span class="gold">━ 原引擎</span><span id="ref" class="blue">━ 潮汐 · 固定 1 秒</span><span id="main" class="mint"></span><span class="pink">┄ 潮汐传感器</span></div>
+<p id="shading">橙色为断采，蓝色为恢复采样后等待建议的时段。传感器断线处没有补点。</p>
+<div id="plots"></div><input type="range" min="0" step="1" aria-label="查看潮汐轨迹采样点"><output></output>
+<div id="events"></div>
+<h2 style="margin-top:14px">两小时统计</h2><table id="metrics"></table>
+<p>原引擎与所选潮汐使用相同采样时刻。温墙按模拟电芯计算，不按滞后读数计算。虚线读数只对应所选潮汐。</p>
+</section>
+<article><h2 id="overview"></h2><table id="matrix"></table><p>每行 12 组，覆盖全部热容、内阻和滞后。峰温和末电量取均值，超墙按 0.1 秒步长累计。</p></article>
+<details><summary>模型、采样及局限</summary>
+<p>等效 6 Ah，从 15% 起充。电芯和机身分开计算，机身发热按半小时周期改变。充电电流响应、热量、传感器和电量每 100 毫秒更新，采样调度独立。游戏温墙 40°C，息屏 43°C。传感器有效读数达到 47°C 时原引擎硬停充，持续外热仍可能让模型升温。极值不是可接受温度。</p>
+<p>等频抖动：0.9–1.1 秒，仍有 7200 次采样。慢采样：0.9–1.2 秒，共 6858 次。调度卡顿不调用引擎；读取失败清空预测和建议窗口。混合中断在慢采样上交替加入卡顿与读取失败。中断期间保持上次目标，恢复后原引擎继续工作，潮汐没有建议时不额外限流。断采不代表拔线。</p>
+<p>图按真实经过的模拟时间绘制，前 3 分钟和中断恢复段加密，其余约每 10 秒取点并保留状态、目标变化。滑块只查图中保留点。图的局部范围不影响两小时统计。曲线不能推断设备安全或确定硬件参数。</p>
+</details>
+<script>
+const records=/*RUNS*/null;
+const $=q=>document.querySelector(q),profiles={steady:'恒定负载',pulse:'短时负载',ramp:'渐变负载',game:'游戏突变',stress:'高热压力'};
+const clocks={regular:'固定 1 秒',jitter:'等频抖动',drift:'慢采样',stall:'调度卡顿',failure:'读取失败',mixed:'混合中断'};
+const states={ready:'建议可用',paused:'暂停',warming:'预热',failed:'读取失败',skipped:'调度卡顿'};
+const colors=['#ffbe76','#95baff','#6ae5ce','#ff8fa1'];
+const controls=['#profile','#cap','#r','#lag','#clock'].map(id=>$(id));
+for(const [sel,opts] of [['#profile',profiles],['#clock',clocks]])
+  for(const [key,title] of Object.entries(opts))$(sel).add(new Option(title,key));
+const span=$('#window'),slider=$('input');
+let active,x;
+function choose(key,win){
+  key.split('-').forEach((v,i)=>controls[i].value=v);
+  draw(win);
+}
+function table(id,head,rows){
+  $(id).innerHTML='<tr>'+head.map(v=>`<th>${v}</th>`).join('')+'</tr>'+rows.map(r=>'<tr>'+r.map(v=>`<td>${v}</td>`).join('')+'</tr>').join('');
+}
+function point(){
+  const [t,cell,sensor,amps,load,target,status]=active[+slider.value];
+  document.querySelectorAll('.cursor').forEach(p=>p.setAttribute('transform',`translate(${x(t)} 0)`));
+  $('output').textContent=`${t.toFixed(1)} 秒 · ${states[status]}　电芯 ${cell.toFixed(2)}°C　读数 ${sensor===null?'缺失':sensor.toFixed(1)+'°C'}　电流 ${amps.toFixed(2)} A　模拟目标 ${target} mA　负载 ${load.toFixed(2)} W`;
+}
+function plot(k,series,gaps,start,end,wall){
+  const traces=k===4?[[series[2],4,2]]:series.map((rows,i)=>[rows,k,i]);
+  if(k===1)traces.push([series[2],2,3]);
+  const vals=traces.flatMap(([rows,j])=>rows.map(p=>p[j])).filter(v=>v!==null);
+  const lo=k===1?Math.floor(Math.min(wall,...vals)-.25):0;
+  const hi=k===1?Math.ceil(Math.max(wall,...vals)+.25):Math.max(1,Math.ceil(Math.max(...vals)*1.05));
+  const y=v=>125-100*(v-lo)/(hi-lo),sec=end-start<=300;
+  const title=k===1?`电芯温度 °C · 温墙 ${wall}°C`:k===3?'响应电流 A':'机身外部负载 W';
+  let s=`<text x="4" y="14">${title}</text><text x="371" y="14" text-anchor="end">${sec?'秒':'分钟'}</text>`;
+  for(let i=0;i<=4;i++){
+    const v=lo+(hi-lo)*i/4,t=start+(end-start)*i/4,h=y(v),a=x(t);
+    s+=`<path d="M38 ${h}H371 M${a} 25V125" stroke="#2a4155"/><text x="34" y="${h+4}" text-anchor="end">${v.toFixed(1)}</text><text x="${a}" y="142" text-anchor="middle">${sec?t:t/60}</text>`;
+  }
+  for(const [a,b,,delay] of gaps){
+    for(const [from,to,fill] of [[a,b,colors[0]],[b,b+(delay||0),colors[1]]]){
+      const l=x(Math.max(start,from/1000)),r=x(Math.min(end,to/1000));
+      if(r>l)s+=`<rect x="${l}" y="25" width="${Math.max(1,r-l)}" height="100" fill="${fill}" opacity=".2"/>`;
+    }
+  }
+  if(k===1)s+=`<path d="M38 ${y(wall)}H371" stroke="#fb7185" stroke-dasharray="6 4"/>`;
+  for(const [rows,j,i] of traces){
+    let d='',pen='M';
+    for(const p of rows){
+      if(p[j]===null){pen='M';continue;}
+      const xx=x(p[0]).toFixed(2),yy=y(p[j]).toFixed(2);
+      d+=j===4&&$('#profile').value!=='ramp'&&pen==='L'?`H${xx}V${yy}`:`${pen}${xx} ${yy}`;
+      pen='L';
+    }
+    if(d)s+=`<path class="curve" d="${d}" fill="none" stroke="${colors[i]}" stroke-width="${i===2?2:1.5}" ${i===3?'stroke-dasharray="3 2"':''}/>`;
+  }
+  return `<svg viewBox="0 0 389 151" role="img" aria-label="${title}">${s}<path class="cursor" d="M0 25V125" stroke="#dfedfa"/></svg>`;
+}
+function draw(win=span.value){
+  const [scene,cap,r,lag,clock]=controls.map(el=>el.value),prefix=[scene,cap,r,lag].join('-');
+  const [base,run]=records[prefix+'-'+clock],reference=records[prefix+'-regular'][1];
+  const ranges=[['完整 2 小时',0,7200],['前 3 分钟',0,180],['前 20 分钟',0,1200]];
+  run.gaps.forEach(([a],i)=>{const t=Math.floor(a/1000);ranges.push([`中断 ${i+1} · ${t} 秒`,t-30,t+130]);});
+  span.replaceChildren(...ranges.map(([label],i)=>new Option(label,i)));
+  span.selectedIndex=+win<ranges.length?+win:0;
+  const [label,start,end]=ranges[span.selectedIndex],regular=clock==='regular';
+  const wall=['game','stress'].includes(scene)?40:43;
+  $('#scene').textContent=`${profiles[scene]} · ${cap} J/K · ${r} mΩ · 滞后 ${lag} 秒 · ${clocks[clock]} · ${label}`;
+  const diff=run.stats.peak_C-reference.stats.peak_C;
+  $('#message').textContent=regular?`本组潮汐峰温 ${run.stats.peak_C.toFixed(3)}°C，原引擎 ${base.stats.peak_C.toFixed(3)}°C。`:
+    `相对同组固定 1 秒采样，潮汐峰温 ${reference.stats.peak_C.toFixed(3)} → ${run.stats.peak_C.toFixed(3)}°C（${diff>0?'+':''}${diff.toFixed(3)}°C），超墙 ${reference.stats.over_s} → ${run.stats.over_s} 秒。`;
+  if(run.gaps.length){
+    const [a,b,,d]=run.gaps[Math.max(0,span.selectedIndex-3)];
+    $('#message').textContent+=` ${a/1000}–${b/1000} 秒断采。`+(d===null?'未在下一次中断或结束前恢复建议。':`恢复采样后 ${d/1000} 秒才重新给出建议。`);
+  }
+  if(scene==='stress')$('#message').textContent+=' 压力场景持续外热，停充后仍可能升温，不代表安全温度。';
+  $('#ref').hidden=regular;$('#main').textContent='━ 潮汐 · '+clocks[clock];$('#shading').hidden=!run.gaps.length;
+  const series=[base,reference,run].map(v=>v.points.filter(p=>p[0]>=start&&p[0]<=end));
+  if(regular)series[1]=[];
+  active=series[2];x=t=>38+333*(t-start)/(end-start);
+  $('#plots').innerHTML=[1,3,4].map(k=>plot(k,series,run.gaps,start,end,wall)).join('');
+  slider.max=active.length-1;slider.value=Math.floor(active.length/2);point();
+  const stats=regular?[base.stats,run.stats]:[base.stats,reference.stats,run.stats];
+  const fields=[['峰温 °C','peak_C',3],['超墙 s','over_s',1],['末电量 %','end_pct',2],['停充 s','stop_s',1],['有效采样','samples',0],['缺采 s','missing_s',1],['建议可用 s','ready_s',1]];
+  table('#metrics',regular?['指标','原引擎','潮汐']:['指标','原引擎','潮汐 · 1 s','潮汐 · 所选'],fields.map(([title,f,n])=>[title,...stats.map(s=>s[f].toFixed(n))]));
+  $('#events').replaceChildren();
+  if(run.gaps.length){
+    $('#events').innerHTML='<h2>断采与恢复 · 潮汐</h2><table id="gaps"></table>';
+    table('#gaps',['中断起点','原因','缺采','恢复后等候'],run.gaps.map(([a,b,kind,d])=>[a/1000+' s',states[kind],(b-a)/1000+' s',d===null?'未恢复':d/1000+' s']));
+  }
+  $('#overview').textContent=profiles[scene]+' · 潮汐采样对照';
+  table('#matrix',['采样','超墙组','峰温 °C','末电量 %'],Object.entries(clocks).map(([id,title])=>{
+    const group=Object.entries(records).filter(([k])=>k.startsWith(scene+'-')&&k.endsWith('-'+id)).map(([,pair])=>pair[1].stats);
+    const avg=f=>(group.reduce((sum,v)=>sum+v[f],0)/group.length).toFixed(2);
+    return [title,group.filter(v=>v.over_s).length+'/'+group.length,avg('peak_C'),avg('end_pct')];
+  }));
+}
+for(const el of [...controls,span])el.onchange=()=>draw();
+slider.oninput=point;
+const example=()=>choose('steady-85-42-48-failure',1);
+$('#example').onclick=example;$('#pulse').onclick=()=>choose('pulse-110-42-48-stall',1);
+$('#ramp').onclick=()=>choose('ramp-110-24-48-mixed',2);
+$('#game').onclick=()=>choose('game-110-24-12-jitter',2);
+$('#stress').onclick=()=>choose('stress-110-42-48-stall',0);
+if(location.hash==='#pic')document.body.className='pic';
+example();
+</script></html>

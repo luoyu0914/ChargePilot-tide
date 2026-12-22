@@ -980,6 +980,155 @@ void limit_test_point(int phase) {
     if ((phase == 1 || phase == 8) && takeover_path) write_str(takeover_path, "300000");
 }
 
+#include "../tools/thermal_mock.h"
+
+static void test_tide_trial(cp_hal_t clean, cp_config_t cfg, bool wired) {
+    strcpy(clean.backend_name, "mock");
+    cp_hal_t h = clean;
+    h.wired_hw_max_ma = 12000;
+    h.wireless_hw_max_ma = 5000;
+    cfg.min_safe_ma = wired ? 1000 : 800;
+    int max = wired ? 12000 : 5000;
+    charge_src_t src = wired ? CHG_SRC_WIRED : CHG_SRC_WIRELESS;
+    char *path = wired ? h.wired_node : h.wireless_node;
+    const char *original = wired ? "12500000" : "5500";
+    write_str(path, original);
+    tide_grant_t grant = {.device="synthetic", .model="mock", .firmware="test-1", .backend="mock", .node=path,
+        .source=src, .unit_ua=wired, .limit_verified=true, .restore_verified=true,
+        .floor_ma=cfg.min_safe_ma, .max_ma=max, .generation=7};
+    strcpy(h.device, grant.device);
+    strcpy(h.model, grant.model);
+    sensor_snapshot_t sens = {.src=src, .valid=true, .current_valid=true, .charge_ma=max,
+                               .temp_deci_c=390, .soc=35};
+    engine_input_t in = {.src=src, .screen=SCREEN_IDLE, .soc=35, .current_ma=max,
+                         .temp_deci_c=390, .now_s=100, .hal_caps=h.caps,
+                         .hal_wired_max_ma=12000, .hal_wireless_max_ma=5000};
+    cp_engine_t engine;
+    engine_init(&engine);
+    engine_decision_t d = engine_step(&engine, &cfg, &in);
+    assert(d.state == ARB_THERMAL && d.target_ma == max);
+    tide_trial_t trial = {0};
+#define POLL(dec) tide_trial_poll(&trial, &h, &cfg, &grant, "test-1", 7, &sens, &in, dec, false)
+    assert(tide_admitted(&h, &grant, "test-1", &cfg, 7, src, false));
+    assert(!tide_admitted(&h, &grant, NULL, &cfg, 7, src, false));
+    assert(!POLL(&d)); /* No lease before an independently confirmed engine command. */
+    assert(!hal_apply_decision(&h, &cfg, &sens, &d, 99, false));
+    assert(h.limit_confirmed && h.touched_hardware);
+    for (int i=0; i<23; ++i) {
+        tide_grant_t bad = grant;
+        cp_hal_t other = h;
+        engine_decision_t blocked = d;
+        switch (i) {
+            case 0: bad.restore_verified=false; break;
+            case 1: bad.limit_verified=false; break;
+            case 2: bad.firmware="test-2"; break;
+            case 3: bad.device="other"; break;
+            case 4: bad.model="other"; break;
+            case 5: bad.source=wired ? CHG_SRC_WIRELESS : CHG_SRC_WIRED; break;
+            case 6: bad.unit_ua=!wired; break;
+            case 7: bad.generation++; break;
+            case 8: bad.node="unknown"; break;
+            case 9: other.op_scope=OP_PJX_UNKNOWN; break;
+            case 10: other.lease_blocked=true; break;
+            case 11: other.restore_pending=true; break;
+            case 12: other.applied_stop=true; break;
+            case 13: blocked.want_bypass=true; break;
+            case 14: blocked.want_charge_stop=true; break;
+            case 15: blocked.state=ARB_HARD_CUTOFF; break;
+            case 16: blocked.state=ARB_CC; break;
+            case 17: other.sysfs_root[0]=0; break;
+            case 18: break; /* observation */
+            case 19: break; /* no grant */
+            case 20: bad.backend="other"; break;
+            case 21: bad.max_ma--; break;
+            case 22: bad.floor_ma++; break;
+        }
+        assert(!tide_trial_poll(&trial, &other, &cfg, i==19 ? NULL : &bad, "test-1", 7,
+                                &sens, &in, &blocked, i==18));
+        assert(!trial.lease.generation && !trial.state.reserve.cap_ma);
+    }
+    in.temp_deci_c = sens.temp_deci_c = wired ? 390 : 410;
+    d = engine_step(&engine, &cfg, &in);
+    int upstream = d.target_ma;
+    assert(POLL(&d));
+    int cap = trial.lease.confirmed_ma;
+    assert(d.target_ma == upstream && cap < upstream && cap > cfg.min_safe_ma);
+    assert(!POLL(&d)); /* repeated timestamp */
+    char rb[64];
+    read_str(path, rb, sizeof(rb));
+    assert(atol(rb) == cap*(wired ? 1000L : 1L));
+    sens.valid = false;
+    in.now_s = 101;
+    sens.src = CHG_SRC_NONE;
+    assert(!POLL(NULL));
+    sens.src = src;
+    in.oplus_current = true;
+    assert(!POLL(NULL));
+    in.oplus_current = false;
+    assert(!tide_trial_poll(&trial, &h, &cfg, &grant, "test-1", 8, &sens, &in, NULL, false));
+    assert(POLL(NULL) && trial.lease.confirmed_ma == cap);
+    in.now_s = 110;
+    assert(POLL(NULL) && trial.lease.confirmed_ma == cfg.min_safe_ma);
+    sens.valid = true;
+    in.now_s = 111;
+    in.current_ma = sens.charge_ma = cfg.min_safe_ma;
+    assert(POLL(&d) && trial.lease.confirmed_ma == cfg.min_safe_ma);
+    assert(!h.applied_stop && !h.applied_bypass);
+    hal_restore_defaults(&h, false);
+    read_str(path, rb, sizeof(rb));
+    assert(!strcmp(rb, original) && !h.touched_hardware && !h.restore_pending);
+    in.now_s = 112;
+    assert(!POLL(&d));
+    puts(wired ? "PASS: Tide wired grant, uA readback, timeout, recovery and restore" :
+                 "PASS: Tide wireless grant, mA readback, timeout, recovery and restore");
+
+    trial = (tide_trial_t){0};
+    assert(!hal_apply_decision(&h, &cfg, &sens, &d, 113, false));
+    in.now_s = 114;
+    assert(POLL(&d));
+    in.now_s = 125; /* Stalled loop: no synthetic failed reads before waking. */
+    assert(POLL(&d) && trial.lease.confirmed_ma == cfg.min_safe_ma);
+    double last_good = trial.state.reserve.last_good;
+    cap = trial.lease.confirmed_ma;
+    write_str(path, "300");
+    in.now_s = 126;
+    assert(!POLL(&d) && h.restore_yielded && trial.lease.blocked);
+    assert(trial.state.reserve.last_good == last_good && trial.lease.confirmed_ma == cap);
+    hal_restore_defaults(&h, false);
+    read_str(path, rb, sizeof(rb));
+    assert(!strcmp(rb, "300"));
+    hal_acknowledge_yield(&h);
+    puts("PASS: Tide rejects external takeover without speculative commit or stale restore");
+    if (wired) {
+        trial = (tide_trial_t){0};
+        h = clean;
+        h.wired_hw_max_ma = max;
+        strcpy(h.device, grant.device);
+        strcpy(h.model, grant.model);
+        write_str(path, original);
+        assert(!hal_apply_decision(&h, &cfg, &sens, &d, 127, false));
+        char stale[32];
+        snprintf(stale, sizeof(stale), "%d", d.target_ma*1000);
+        async_path = path;
+        async_old = stale;
+        async_new = NULL;
+        reads = 0;
+        in.now_s = 128;
+        assert(!POLL(&d) && reads == 4 && h.limit_unconfirmed && trial.lease.blocked);
+        async_path = async_old = NULL;
+        reads = 0;
+        assert(!trial.lease.confirmed_ma && !trial.state.reserve.cap_ma);
+        hal_restore_defaults(&h, false);
+        read_str(path, rb, sizeof(rb));
+        assert(!strcmp(rb, stale));
+        hal_acknowledge_yield(&h);
+        in.now_s = 129;
+        assert(!POLL(&d));
+        puts("PASS: Tide unconfirmed store blocks re-entry and never restores a stale baseline");
+    }
+#undef POLL
+}
+
 static void test_async_controls(cp_hal_t clean, cp_config_t *cfg) {
     sensor_snapshot_t sens = {.src=CHG_SRC_WIRED};
     engine_decision_t d = {.state=ARB_THERMAL, .target_ma=500};
@@ -1422,6 +1571,8 @@ static void test_limit_release(void) {
     snprintf(h.wireless_node, sizeof(h.wireless_node), "%s/q", dir);
     snprintf(saved, sizeof(saved), "%s/saved", dir);
 #ifdef CP_LIMIT_TEST
+    test_tide_trial(h, cfg, true);
+    test_tide_trial(h, cfg, false);
     test_record_faults(h, &cfg);
     test_channel_guards(h, &cfg);
     test_late_driver(h, &cfg);
@@ -1518,7 +1669,92 @@ static void test_limit_release(void) {
     puts("PASS: release yields on changed readback or replacement node at the same path");
 }
 
+static void test_thermal_replay(void) {
+    for (int game = 0; game <= 1; ++game) {
+        cp_config_t cfg;
+        config_init_defaults(&cfg);
+        strcpy(cfg.games[0], "com.test.game");
+        cfg.games_count = 1;
+        cfg.game_policy = GAME_POLICY_CURRENT;
+        cfg.bypass_temp_enable = 0;
+        cp_engine_t eng;
+        engine_init(&eng);
+        engine_input_t in = {.src=CHG_SRC_WIRED, .screen=game ? SCREEN_INTERACTIVE : SCREEN_IDLE,
+            .soc=45, .hal_caps=HAL_CAP_WIRED_CURR|HAL_CAP_CHARGE_DISABLE,
+            .hal_wired_max_ma=12000, .fg_pkg=game ? cfg.games[0] : ""};
+        int wall = game ? cfg.wall_screen_on_deci : cfg.wall_idle_deci;
+        int last_drop = -100, last_rise = -100, drops = 0, rises = 0;
+        for (int t = 0; t < 600; ++t) {
+            /* Warm-up, hot plateau, cooling, then noise below the dead band. */
+            in.now_s = 1000+t;
+            in.temp_deci_c = wall + (t < 60 ? -15+t/2 : t < 180 ? 15 :
+                t < 270 ? 15-(t-180)/2 : t < 480 ? -30 : -30+t%3-1);
+            engine_decision_t d = engine_step(&eng, &cfg, &in);
+            assert(!d.want_bypass && !d.want_charge_stop);
+            assert(d.target_ma >= cfg.min_safe_ma && d.target_ma <= (game ? cfg.game_max_ma : 12000));
+            if (t >= 120 && t < 180) assert(d.target_ma == cfg.min_safe_ma);
+            if (d.thermal_step_ma < 0) {
+                assert(t < 180 && !rises);
+                if (d.pred.signal != PRED_TIGHTEN_RISE) {
+                    assert(t-last_drop >= 6);
+                    last_drop = t;
+                }
+                ++drops;
+            } else if (d.thermal_step_ma > 0) {
+                assert(t > 180 && t-last_rise >= 9 && t < 480);
+                last_rise = t;
+                ++rises;
+            }
+            if (t >= 460) assert(d.target_ma == (game ? cfg.game_max_ma : 12000));
+        }
+        assert(drops && rises);
+        printf("PASS: 600s %s thermal replay: %d cuts, %d recoveries, no direction chatter\n",
+               game ? "game" : "idle", drops, rises);
+    }
+}
+
+static void test_fast_rise(void) {
+    cp_config_t cfg;
+    config_init_defaults(&cfg);
+    cp_engine_t e;
+    engine_init(&e);
+    engine_input_t in = {.src=CHG_SRC_WIRED, .screen=SCREEN_IDLE, .soc=45,
+        .hal_caps=HAL_CAP_WIRED_CURR|HAL_CAP_CHARGE_DISABLE, .hal_wired_max_ma=12000, .fg_pkg=""};
+    for (int i = 0; i <= 14; ++i) {
+        in.now_s = 100+i;
+        in.temp_deci_c = 415 + i/2;
+        engine_decision_t d = engine_step(&e, &cfg, &in);
+        assert(d.target_ma == (i < 10 ? 12000 : 11000));
+        if (i == 10) assert(d.pred.signal == PRED_TIGHTEN_RISE && d.thermal_step_ma == -1000);
+    }
+    in.now_s++;
+    in.temp_deci_c = 440;
+    assert(engine_step(&e, &cfg, &in).target_ma < 11000);
+    in.now_s++;
+    in.temp_deci_c = 470;
+    engine_decision_t d = engine_step(&e, &cfg, &in);
+    assert(d.state == ARB_HARD_CUTOFF && d.want_charge_stop && d.target_ma == cfg.min_safe_ma);
+    for (int mode = 0; mode < 3; ++mode) {
+        engine_reset_session(&e);
+        for (int i = 0; i <= 10; ++i) {
+            in.now_s = 200+i+(mode == 1 && i > 4 ? 5 : 0);
+            in.temp_deci_c = mode == 0 ? (i == 10 ? 422 : 415) : (mode == 1 ? 415 : 380) + i/2;
+            assert(engine_step(&e, &cfg, &in).target_ma == 12000);
+        }
+    }
+    engine_reset_session(&e);
+    for (int i = 0; i <= 49; ++i) {
+        in.now_s = 300+i;
+        in.temp_deci_c = 416 + (i*4)/30;
+        engine_decision_t d = engine_step(&e, &cfg, &in);
+        assert(d.target_ma == (i >= 30 ? 11000 : 12000));
+    }
+    puts("PASS: near-wall sustained rise pre-step, no spike/gap/cold trigger, no delay to upper or hard protection");
+}
+
 int main(void) {
+    test_fast_rise();
+    test_thermal_replay();
     test_limit_release();
     test_final_current_limits();
     test_recovery();

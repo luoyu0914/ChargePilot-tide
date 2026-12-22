@@ -1,0 +1,1 @@
+window.tideCandidates = [["HNAAK", "AAK-AN00"], ["OP5D06L1", "PJX110"], ["OP6117L1", "PLR110"], ["fuxi", "2211133C"], ["haotian", "2410DPN6CC"], ["myron", "25102RKBEC"], ["pandora", "25098PN5AC"], ["popsicle", "2509FPN0BC"], ["shennong", "23116PN5BC"], ["vermeer", "23113RKC6C"], ["warsaw", "M332BF"]];

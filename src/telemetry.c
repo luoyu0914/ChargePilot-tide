@@ -1,4 +1,5 @@
 #include "telemetry.h"
+#include "history.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -7,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -159,6 +161,9 @@ int telemetry_write_status(cp_telemetry_t *tel,
         hal->limit_command && !strcmp(hal->limit_command, "retained") ? "retained" :
         wired && !dec->want_bypass && hal->applied_bypass && hal->applied_wired_ma != dec->target_ma ? "deferred" :
         !hal->limit_command ? "idle" : "ok";
+    bool withheld = tel->tide_phase && !strcmp(tel->tide_phase, "locked") &&
+                    !hal->limit_write_failed && !hal->limit_unconfirmed;
+    if (withheld) limit = "idle";
     const op_control_t *op=&hal->op_control;
     if (wired && op->automatic && !effective_dry_run) {
         limit=(op->blocked&OP_SLOW) ? "failed" : !(op->armed&OP_SLOW) ? "unsupported" :
@@ -207,6 +212,25 @@ int telemetry_write_status(cp_telemetry_t *tel,
             plugged && wired && screen == SCREEN_INTERACTIVE ? cfg->max_ma_screen_on : 0,
             plugged ? dec->thermal_ceiling_ma : 0, plugged ? dec->thermal_limit_ma : 0,
             plugged ? dec->thermal_step_ma : 0, cfg->pred_horizon_s, bp, limit);
+    const char *phase = tel->tide_phase;
+    if (!running) phase = "stopped";
+    else if (hal->limit_unconfirmed || hal->lease_blocked || hal->restore_pending || hal->switch_pending)
+        phase = "locked";
+    else if (hal->restore_yielded) phase = "yielded";
+    else if (!global->thermal_shadow && !phase) phase = "off";
+    else if (!valid && !phase) phase = "missing";
+    else if (valid && !plugged) phase = "idle";
+    else if (!phase) phase = "observe";
+    bool confirmed = !strcmp(phase, "gap") || !strcmp(phase, "rebuild") || !strcmp(phase, "control");
+#ifdef CP_WIRED_PILOT
+    if (tel->pilot_device && running) {
+        confirmed |= !strcmp(phase,"pilot");
+        fprintf(fp, "  \"tide_pilot_authorized\": %s, \"tide_pilot_ready\": %s,\n",tel->pilot_authorized ? "true" : "false",
+                valid && tel->pilot_ready ? "true" : "false");
+    }
+#endif
+    fprintf(fp, "  \"tide_phase\": \"%s\", \"tide_cap_ma\": %d,\n",
+            phase, confirmed ? tel->tide_cap_ma : 0);
     /* Count daemon samples, not WebUI refreshes. This is not a control input. */
     if (hal->op_scope == OP_NONE) {
         long rb = wired ? sens->wired_readback : sens->wireless_readback;
@@ -223,8 +247,8 @@ int telemetry_write_status(cp_telemetry_t *tel,
         tel->mismatch_target = target;
         tel->mismatch_source = sens->src;
         snprintf(tel->mismatch_protocol, sizeof(tel->mismatch_protocol), "%s", sens->protocol);
-        const char *command = plugged && hal->limit_command ? hal->limit_command : "none";
-        const char *readback = !plugged ? "none" : hal->limit_confirmed ? "match" :
+        const char *command = plugged && !withheld && hal->limit_command ? hal->limit_command : "none";
+        const char *readback = !plugged || withheld ? "none" : hal->limit_confirmed ? "match" :
             !strcmp(command, "sent") && hal->limit_unconfirmed ? "unconfirmed" : "none";
         const char *effect = !comparable ? "unknown" : tel->mismatch_samples >= 3 ? "divergent" :
             high ? "above" : "sample_only";
@@ -301,6 +325,11 @@ int telemetry_write_status(cp_telemetry_t *tel,
                 global->night_max_ma, cfg->night_enable ? "false" : "true",
                 engine_is_night_time(dec->night_local_min, global->night_start_min, global->night_end_min) ? "true" : "false");
     }
+    fprintf(fp, "  \"archive_error\": %s,\n", tel->archive_error ? "true" : "false");
+    if (valid && tel->cpu.valid_count)
+        fprintf(fp, "  \"cpu_temp_c\": %.1f, \"cpu_zone\": %d, \"cpu_zones_valid\": %d,\n",
+                tel->cpu.milli_c / 1000.0, tel->cpu.hottest_zone, tel->cpu.valid_count);
+    else fputs("  \"cpu_temp_c\": null, \"cpu_zone\": null, \"cpu_zones_valid\": 0,\n", fp);
     if (plugged) fprintf(fp, "  \"control_temp_c\": %.2f,\n", dec->pred.control_temp_c);
     else fputs("  \"control_temp_c\": null,\n", fp);
     fprintf(fp,
@@ -352,6 +381,7 @@ int telemetry_write_status(cp_telemetry_t *tel,
             "  \"model\": \"%s\",\n"
             "  \"hal\": {\n"
             "    \"backend\": \"%s\",\n"
+            "    \"mca_check\": \"%s\",\n"
             "    \"profile\": \"%s\",\n"
             "    \"caps_mask\": %u,\n"
             "    \"wired_curr\": %s,\n"
@@ -413,6 +443,7 @@ int telemetry_write_status(cp_telemetry_t *tel,
             e_dev,
             e_model,
             e_be,
+            sens->mca_check ? sens->mca_check : "none",
             e_prof,
             hal->caps,
             (hal->caps & HAL_CAP_WIRED_CURR) ? "true" : "false",
@@ -452,7 +483,7 @@ static void trim_history_file(cp_telemetry_t *tel) {
         return;
     }
 
-    char header[256] = "ts,temp_c,pred_c,wall_c,current_ma,target_ma,soc,state,src,power_mw\n";
+    char header[256] = CP_HISTORY_HEADER;
     char buf[256];
     int total = 0;
 
@@ -491,25 +522,19 @@ static void trim_history_file(cp_telemetry_t *tel) {
     free(lines);
 }
 
-int telemetry_append_history(cp_telemetry_t *tel,
+static int append_locked(cp_telemetry_t *tel,
                              const sensor_snapshot_t *sens,
-                             const engine_decision_t *dec) {
+                             const engine_decision_t *dec, const char *control, const char *extra) {
     if (!tel || !sens || !dec) return -1;
 
-    struct stat st;
-    bool need_header = (stat(tel->history_path, &st) != 0 || st.st_size == 0);
-
-    /* Format the optional header and sample together without opening a stream. */
-    int fd = open(tel->history_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
-    if (fd < 0) return -1;
-    const char *header = "ts,temp_c,pred_c,wall_c,current_ma,target_ma,soc,state,src,power_mw\n";
-    if (need_header) tel->history_rows = 0;
-
-    char current[16] = "", power[16] = "";
+    char row[256];
+    char current[16] = "", power[16] = "", voltage[16] = "", cpu[16] = "";
+    if (tel->cpu.valid_count) snprintf(cpu, sizeof(cpu), "%.1f", tel->cpu.milli_c / 1000.0);
+    if (sens->voltage_mv > 0) snprintf(voltage, sizeof(voltage), "%d", sens->voltage_mv);
     if (sens->current_valid) snprintf(current, sizeof(current), "%d", sens->charge_ma);
     if (sens->current_valid && sens->voltage_mv > 0) snprintf(power, sizeof(power), "%d", sens->power_mw);
-    dprintf(fd, "%s%ld,%.1f,%.2f,%.1f,%s,%d,%d,%s,%s,%s\n",
-            need_header ? header : "", (long)time(NULL),
+    int len = snprintf(row, sizeof(row), "%ld,%.1f,%.2f,%.1f,%s,%d,%d,%s,%s,%s,%s,%s,%d,%s,%s,%s\n",
+            (long)time(NULL),
             sens->temp_deci_c / 10.0,
             dec->pred.pred_temp_c,
             dec->active_wall_deci_c / 10.0,
@@ -517,15 +542,38 @@ int telemetry_append_history(cp_telemetry_t *tel,
             dec->target_ma,
             sens->soc,
             arb_state_name(dec->state),
-            charge_src_name(sens->src), power);
-    close(fd);
+            charge_src_name(sens->src), power, voltage, pred_signal_name(dec->pred.signal), dec->thermal_step_ma, control, extra, cpu);
+    if (len <= 0 || len >= (int)sizeof(row)) return -1;
+    bool failed = history_append(tel->runtime_dir, row, (size_t)len) != 0;
+    if (failed != tel->archive_error)
+        telemetry_log(tel, failed ? "WARN" : "INFO", failed ? "sample archive incomplete; check storage" : "sample archive resumed");
+    tel->archive_error = failed;
+
+    /* The rolling CSV is only a small WebUI cache, not the archive. */
+    struct stat st;
+    bool need_header = stat(tel->history_path, &st) != 0 || !st.st_size;
+    int fd = open(tel->history_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    if (need_header) tel->history_rows = 0;
+    int n = dprintf(fd, "%s%s", need_header ? CP_HISTORY_HEADER : "", row);
+    if (close(fd) || n < 0) return -1;
     if (need_header) chmod(tel->history_path, 0644);
 
     tel->history_rows++;
-    if (tel->history_rows > CP_HISTORY_MAX + 32) {
+    if (tel->history_rows > CP_HISTORY_MAX + 60) {
         trim_history_file(tel);
     }
     return 0;
+}
+
+int telemetry_append_history(cp_telemetry_t *tel, const sensor_snapshot_t *sens,
+                             const engine_decision_t *dec, const char *control, const char *extra) {
+    int root = open(tel->runtime_dir, O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if (root < 0) return -1;
+    /* A manual purge must not stall charge control. */
+    int rc = flock(root, LOCK_SH|LOCK_NB) ? -1 : append_locked(tel, sens, dec, control, extra);
+    close(root);
+    return rc;
 }
 
 void telemetry_print_probe_json(const cp_hal_t *hal, const sensor_snapshot_t *sens) {

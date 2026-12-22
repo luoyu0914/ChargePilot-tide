@@ -78,6 +78,7 @@
     </div>
     <div class="telemetry">
       <div><span>电池温度</span><b id="m-temp">—</b></div>
+      <div><span>处理器温度</span><b id="m-cpu">—</b></div>
       <div><span id="m-curr-label">电池电流</span><b id="m-curr">—</b></div>
       <div><span>电池电压</span><b id="m-voltage">—</b></div>
     </div>
@@ -116,18 +117,59 @@
     <p class="q-sub" id="manual-charge-hint" aria-live="polite"></p><p class="q-sub" id="session-status" aria-live="polite"></p>
   </article>
   <article class="card plot">
-    <div class="card-head">近期趋势<div class="seg-control" aria-label="趋势类型"><button id="plot-temp" type="button" class="active" aria-pressed="true">温度与电流</button><button id="plot-power" type="button" aria-pressed="false">功率</button></div></div>
+    <div class="card-head">近期趋势<div class="seg-control" aria-label="趋势类型"><button id="plot-temp" type="button" class="active" aria-pressed="true">电池</button><button id="plot-cpu" type="button" aria-pressed="false">处理器</button><button id="plot-power" type="button" aria-pressed="false">功率</button></div></div>
     <div id="temp-panel">
-      <div class="legend"><span>温度</span><span>预测</span><span>电流幅值</span><span>温墙</span></div>
+      <div class="legend"><span>电池温度</span><span>预测</span><span>电流幅值</span><span>温墙</span></div>
       <svg id="trend-svg" viewBox="0 0 360 160" role="img" aria-label="温度和电流幅值趋势"></svg>
       <div class="q-sub" id="m-pred"></div>
+    </div>
+    <div id="cpu-panel" hidden>
+      <p class="q-sub">CPU 温区最高有效读数，仅供观察，不参与充电控制。</p>
+      <svg id="cpu-svg" viewBox="0 0 360 160" role="img" aria-label="处理器温度趋势"></svg>
     </div>
     <div id="power-panel" hidden>
       <p class="q-sub">电池净功率 · 充入为正，放出为负</p>
       <svg id="power-svg" viewBox="0 0 360 160" role="img" aria-label="电池充放电功率"></svg>
     </div>
-    <div class="q-sub" id="chart-meta">等待采样</div>
+    <div class="hist-row"><div class="q-sub" id="chart-meta">等待采样</div><button id="hist-open" type="button" class="btn-ghost">充电历史</button></div>
   </article>
+</section>
+<section class="tab-panel" id="tab-history">
+  <div class="page-head"><button type="button" class="btn-ghost" id="hist-back">返回</button><h1>充电历史</h1><button type="button" class="btn-ghost" id="hist-refresh">刷新</button></div>
+  <article class="card">
+    <div class="card-head"><label for="hist-select">接电记录</label><span id="hist-count"></span></div>
+    <select id="hist-select" aria-label="选择接电记录"></select>
+    <div class="hist-row"><button id="hist-new" type="button">较新记录</button><button id="hist-old" type="button">更早记录</button></div>
+    <p class="q-sub" id="hist-status" role="status"></p>
+    <div id="hist-summary" hidden></div>
+  </article>
+  <article class="card" id="hist-detail" hidden>
+    <div class="card-head">充电曲线<button class="btn-ghost" type="button" id="hist-export">导出本次</button></div>
+    <div class="hist-row"><button type="button" id="hist-compare">温控对照</button><span>实测 / 原目标 / 潮汐建议</span></div>
+    <p class="q-sub" id="hist-key" hidden>电流：蓝色实测、橙色虚线原目标、绿色潮汐建议。电池温度：紫色虚线为原引擎预测。处理器温度仅供对照。空档不连线。</p>
+    <div id="hist-metrics" aria-label="显示曲线"></div>
+    <div class="hist-row" id="hist-block" hidden><button id="hist-prev" type="button">前一段</button><span id="hist-range"></span><button id="hist-next" type="button">后一段</button></div>
+    <div class="hist-row"><button id="hist-less" type="button" aria-label="缩小时间轴">−</button><button id="hist-fit" type="button">全段</button><button id="hist-more" type="button" aria-label="放大时间轴">＋</button></div>
+    <div id="hist-charts"></div>
+    <input id="hist-slider" type="range" min="0" max="1" value="0" aria-label="逐点查看采样">
+    <p id="hist-point"></p><p class="q-sub" id="hist-reference" hidden></p>
+    <p class="q-sub">点按查看，横拖平移。虚线为温墙，圆点是事件；空档不补点。功率为电池侧净功率。</p>
+    <h3>温控事件 · 当前视窗</h3><div id="hist-events"></div>
+    <p class="q-sub">步进是温控器的决定，不代表实际电流变化。让出控制不代表已确认写入者。</p>
+  </article>
+  <article class="card"><div class="card-head">本机热特性档案</div>
+    <p class="q-sub">策略 → 全局默认 → 潮汐温控。每窗连续 61 点，电流极差 ≤ 200 mA、首尾温差 ≤ 0.1°C 记为稳定。证据按稳定窗数分级：不足 3、3–9、至少 10。仅代表样本量。</p>
+    <p class="q-sub">汇总后，打开「温控对照」可查看同供电、场景和温区的历史参考。至少 10 个稳定窗、稳定占比 ≥ 80%、稳定窗均值极差 ≤ 500 mA 才显示。不会修改策略。</p>
+    <div class="hist-row"><button type="button" id="hist-learn">汇总档案</button><button type="button" id="hist-learn-export">导出 CSV</button><button type="button" id="hist-learn-clear">重置档案</button></div>
+    <p id="hist-learn-status" class="q-sub" role="status"></p><div id="hist-learn-data"></div>
+  </article>
+  <dialog id="hist-learn-confirm"><h2>重置档案统计？</h2><p>从现在开始重新统计。原始采样、历史曲线和已导出文件保留。若要删除采样，请使用清空本机采样历史。</p><div class="hist-row"><button id="hist-learn-cancel">取消</button><button id="hist-learn-reset">确认重置</button></div></dialog>
+  <article class="card"><div class="card-head">采样存储<span id="hist-size"></span></div>
+    <p class="q-sub">按接电区间统计。拔线、切换供电来源、时间回退或间隔超过 90 秒会分段。平均功率按有效采样点计算。</p>
+    <button id="hist-clear" type="button">清空本机采样历史</button>
+  </article>
+  <dialog id="hist-confirm"><h2>清空所有采样？</h2><p>所有接电记录、离线采样和近期曲线将永久删除。配置、控制记录及已导出的文件不受影响。建议先在诊断页导出快照。</p>
+    <div class="hist-row"><button type="button" id="hist-cancel">取消</button><button type="button" id="hist-delete">确认永久清空</button></div></dialog>
 </section>
 <section class="tab-panel" id="tab-thermal">
   <div class="page-head"><h1>全局默认</h1><button type="button" id="global-back" class="btn-ghost">返回策略</button></div>
@@ -144,6 +186,10 @@
             <input type="checkbox" id="quick-dry-run" aria-label="仅观察模式">
             <span class="slider"></span>
           </label>
+        </div>
+        <div class="quick-item">
+          <div><div class="q-label">潮汐温控 · 实验</div><div class="q-sub">本地记录屏幕、场景及建议，不接管充电。只想观察时还需开启「仅观察模式」。</div></div>
+          <label class="switch"><input type="checkbox" id="cfg-shadow" aria-label="潮汐温控"><span class="slider"></span></label>
         </div>
   </article>
   <h3 class="section-name">充电设置</h3>
@@ -414,6 +460,16 @@
 <section class="tab-panel" id="tab-diag">
   <div class="page-head"><h1>诊断</h1><button class="btn-ghost" id="export-open" type="button"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-export"/></svg>导出快照</button></div>
   <p id="diag-export-state" class="q-sub" role="status"></p>
+  <!-- WIRED_PILOT_BEGIN -->
+  <article class="card" id="pilot-panel" hidden>
+    <h2>潮汐 · 有线自适应内测</h2>
+    <p class="q-sub">仅限 Root 和有线动态温控。Root 不保证恢复原值，未适配的通道不可用。会真实写入限流节点，在原策略上限内升降。授权不计时，重启、重新插线后符合条件会自动生效。原厂接管时让权。请全程看护，异常时立即拔线。</p>
+    <p id="pilot-note" role="status"></p>
+    <label id="pilot-consent"><input id="pilot-ok" type="checkbox"> 我同意持续授权此有线通道</label>
+    <button type="button" class="btn-primary" id="pilot-start" disabled>授权并开启自适应温控</button>
+    <button type="button" class="btn-ghost" id="pilot-stop" hidden>撤销授权并交回原策略</button>
+  </article>
+  <!-- WIRED_PILOT_END -->
   <article class="card runtime"><h2>运行状态</h2>
         <p id="diag-reason" class="q-sub"></p>
         <div class="kv-grid" id="diag-versions"></div>
@@ -457,7 +513,7 @@
 <details class="fold" id="group-thermal"><summary><span class="tile"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-heat"/></svg></span><span>温控与策略切换</span><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-arrow"/></svg></summary>
 <div class="fold-body">
         <div id="diag-thermal" class="kv-grid"></div>
-        <p class="q-sub">判定温度用于日常温控，高温硬保护只看实温。步进是本轮温控器的调整量，最终请求还受其他策略约束。</p>
+        <p class="q-sub">处理器温度取已识别 CPU 温区中的最高有效读数，无法读取时显示「—」。它不参与温控；高温硬保护只看电池实温。步进是本轮温控器的调整量，最终请求还受其他策略约束。</p>
         <p class="q-sub">近期记录（最新在前，含之前的充电会话）</p>
         <ol id="diag-events" class="diag-events"></ol>
 </div>
@@ -572,8 +628,9 @@
 </nav>
 <dialog id="export-sheet" aria-labelledby="export-title">
   <h2 id="export-title">导出诊断快照</h2>
-        <p class="q-sub">导出包含设备、配置、最近 120 个采样点及最多 30 条策略事件。默认隐藏应用包名，不含应用名单。分享前请检查内容。</p>
+        <p class="q-sub">JSON 包含设备、配置、最近 120 点及最多 30 条策略事件。另存同名 .csv.zst，解压可查看全部已保存采样，含时间、电量、电池与处理器温度、电流和功率，可能透露充电习惯。默认隐藏包名，不含应用名单。请按需分享。</p>
         <label class="q-sub"><input type="checkbox" id="diag-include-app"> 附上当前匹配与前台应用包名</label>
+  <label class="q-sub" id="diag-warsaw-row" hidden><input type="checkbox" id="diag-warsaw"> 附上本机固件版本、供电状态与两路 MCA 原始值（只读，不上传）</label>
   <button type="button" class="btn-primary" id="btn-export-diag">保存到下载目录</button>
   <button type="button" class="btn-ghost" id="export-cancel">取消</button>
 </dialog>
@@ -594,7 +651,9 @@
     <button type="button" class="btn-ghost" id="global-leave-discard">放弃修改</button>
     <button type="button" class="btn-ghost" id="global-leave-cancel">继续编辑</button>
   </dialog>
+  <script src="history.js"></script>
   <script src="oplus.js"></script>
+  <script src="reported.js"></script>
   <script src="compat.js"></script>
   <script src="app-profiles.js"></script>
   <script src="app.js"></script>

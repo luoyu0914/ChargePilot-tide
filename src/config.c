@@ -87,7 +87,7 @@ void config_init_defaults(cp_config_t *cfg) {
 
     cfg->dry_run = 0;
     cfg->charge_mode = MODE_THERMAL;
-    cfg->poll_sec = 3;
+    cfg->poll_sec = 1;
     cfg->unplug_poll_sec = 15;
 
     cfg->wall_idle_deci = 430;
@@ -209,10 +209,12 @@ int config_load_file(cp_config_t *cfg, const char *conf_path) {
 
         if (strcmp(key, "DRY_RUN") == 0) {
             cfg->dry_run = parse_int_clamped(val, cfg->dry_run, 0, 1);
+        } else if (strcmp(key, "THERMAL_SHADOW") == 0) {
+            cfg->thermal_shadow = !strcmp(val, "1");
         } else if (strcmp(key, "CHARGE_MODE") == 0) {
             cfg->charge_mode = (strcmp(val, "cc") == 0 || strcmp(val, "CC") == 0) ? MODE_CC : MODE_THERMAL;
         } else if (strcmp(key, "POLL_SEC") == 0) {
-            cfg->poll_sec = parse_int_clamped(val, cfg->poll_sec, 1, 30);
+            cfg->poll_sec = 1; /* Legacy profiles: plugged cadence is now fixed. */
         } else if (strcmp(key, "UNPLUG_POLL_SEC") == 0) {
             cfg->unplug_poll_sec = parse_int_clamped(val, cfg->unplug_poll_sec, 3, 60);
         } else if (strcmp(key, "WALL_IDLE") == 0) {

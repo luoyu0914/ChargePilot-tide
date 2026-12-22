@@ -302,12 +302,13 @@ static bool try_load_profile(cp_hal_t *hal) {
     return false;
 }
 
+static const char *const wired_candidates[] = {
+    "/sys/devices/platform/soc/soc:mca_charger_thermal/wired_chg_curr",
+    "/sys/class/xm_power/charger/charger_thermal/wired_chg_curr",
+    NULL
+};
+
 static void probe_xiaomi_mca(cp_hal_t *hal) {
-    static const char *const wired_candidates[] = {
-        "/sys/devices/platform/soc/soc:mca_charger_thermal/wired_chg_curr",
-        "/sys/class/xm_power/charger/charger_thermal/wired_chg_curr",
-        NULL
-    };
     static const char *const wireless_candidates[] = {
         "/sys/devices/platform/soc/soc:mca_charger_thermal/wireless_chg_curr",
         "/sys/class/xm_power/charger/charger_thermal/wireless_chg_curr",
@@ -331,6 +332,7 @@ static void probe_xiaomi_mca(cp_hal_t *hal) {
             if (is_writable_node(full)) {
                 snprintf(hal->wired_node, sizeof(hal->wired_node), "%s", full);
                 hal->wired_unit_ua = true;
+                hal->mca_path = i + 1;
                 hal->wired_hw_max_ma = 15600;
                 hal->caps |= HAL_CAP_WIRED_CURR;
                 found_mca = true;
@@ -524,6 +526,7 @@ int hal_probe(cp_hal_t *hal, const cp_config_t *cfg) {
     hal->bypass_result = NULL;
     hal->caps = HAL_CAP_NONE;
     hal->control_configured = false;
+    hal->mca_path = hal->mca_matches = 0;
     snprintf(hal->backend_name, sizeof(hal->backend_name), "unprobed");
     hal->wired_node[0] = '\0';
     hal->wireless_node[0] = '\0';
@@ -680,6 +683,46 @@ static int battery_number(const cp_hal_t *hal, const char *path, long *value) {
     return 0;
 }
 
+/* Do not infer units or grant control from a plausible raw value. */
+static const char *mca_observe(cp_hal_t *hal, const sensor_snapshot_t *s) {
+    unsigned prior = hal->mca_matches;
+    hal->mca_matches = 0;
+    if (s->src != CHG_SRC_WIRED || strcmp(s->status, "Charging") ||
+        !s->current_valid || s->charge_ma < 150) return "waiting";
+    char path[CP_MAX_PATH], text[32];
+    join_sysfs_path(hal, "/sys/class/power_supply/usb/online", path, sizeof(path));
+    if (read_text_file(path, text, sizeof(text)) || strcmp(text, "1")) return "source";
+    join_sysfs_path(hal, "/sys/class/power_supply/wireless/online", path, sizeof(path));
+    if (read_text_file(path, text, sizeof(text)) || strcmp(text, "0")) return "source";
+
+    unsigned paths = 0;
+    limit_origin_t now = {0};
+    for (int i = 0; wired_candidates[i]; ++i) {
+        join_sysfs_path(hal, wired_candidates[i], path, sizeof(path));
+        struct stat st;
+        if (stat(path, &st)) {
+            if (errno == ENOENT && i + 1 != hal->mca_path) continue;
+            return "invalid";
+        }
+        if (!S_ISREG(st.st_mode) || read_text_file(path, text, sizeof(text)) ||
+            !*text || strlen(text) > 8 || text[strspn(text, "0123456789")]) return "invalid";
+        long raw = strtol(text, NULL, 10);
+        if (raw != s->wired_readback) return "conflict";
+        if (raw < 100000 || raw > 22000000) return "range";
+        paths |= 1u << i;
+        if (i + 1 == hal->mca_path) {
+            if (!(st.st_mode & 0222)) return "invalid";
+            now = (limit_origin_t){st.st_dev, st.st_ino, raw};
+        }
+    }
+    if (paths != hal->mca_paths || now.dev != hal->mca_last.dev ||
+        now.ino != hal->mca_last.ino || now.raw != hal->mca_last.raw) prior = 0;
+    hal->mca_paths = paths;
+    hal->mca_last = now;
+    hal->mca_matches = prior < 3 ? prior + 1 : 3;
+    return hal->mca_matches == 3 ? "consistent" : "sampling";
+}
+
 int hal_finish_sample(cp_hal_t *hal, sensor_snapshot_t *out) {
     if (!hal || !out) return -1;
     char p[CP_MAX_PATH];
@@ -687,6 +730,7 @@ int hal_finish_sample(cp_hal_t *hal, sensor_snapshot_t *out) {
     long temp_raw = 0;
     join_sysfs_path(hal, "/sys/class/power_supply/battery/temp", p, sizeof(p));
     if (battery_number(hal,p, &temp_raw) != 0 || temp_raw < 0 || temp_raw > 850) {
+        hal->mca_matches = 0;
         out->valid = false;
         return -1;
     }
@@ -766,6 +810,7 @@ int hal_finish_sample(cp_hal_t *hal, sensor_snapshot_t *out) {
         if (read_long_file(hal->wireless_node, &rb) == 0) out->wireless_readback = rb;
     }
 
+    if (hal->mca_path) out->mca_check = mca_observe(hal, out);
     out->valid = true;
     return 0;
 }
@@ -1151,6 +1196,25 @@ void hal_load_limits(cp_hal_t *h) {
     }
 }
 
+#ifdef CP_TIDE_FIXTURE
+/* The isolated daemon can resume one same-boot lease without first restoring
+ * its higher baseline. Never adopt a replaced node or an ambiguous journal. */
+bool hal_fixture_resume(cp_hal_t *h, charge_src_t src) {
+    bool wired = src == CHG_SRC_WIRED;
+    int applied = wired ? h->applied_wired_ma : h->applied_wireless_ma;
+    if (!h->restore_pending || h->restore_yielded || h->lease_blocked || h->switch_pending ||
+        h->boot_unavailable || applied <= 0 || (wired ? h->applied_wireless_ma : h->applied_wired_ma) >= 0 ||
+        !journal_matches(h, wired)) return false;
+    const limit_origin_t *origin = wired ? &h->wired_origin : &h->wireless_origin;
+    struct stat st;
+    long raw, scale = (wired ? h->wired_unit_ua : h->wireless_unit_ua) ? 1000 : 1;
+    if (read_limit(wired ? h->wired_node : h->wireless_node, &st, &raw) ||
+        !same_node(origin, &st) || raw != applied*scale) return false;
+    h->restore_pending = false;
+    return true;
+}
+#endif
+
 /* Two names for a single control cannot own separate baselines or units. */
 static bool shared_limit_node(const cp_hal_t *h, bool wired, const struct stat *st) {
     const char *other = wired ? h->wireless_node : h->wired_node;
@@ -1311,7 +1375,12 @@ int hal_apply_decision(cp_hal_t *hal, const cp_config_t *cfg, const sensor_snaps
 
     /* 3. Apply wired/wireless current limit */
     if (dec->target_ma > 0) {
+#ifdef CP_TIDE_FIXTURE
+        bool cold = (sens->src == CHG_SRC_WIRED ? hal->applied_wired_ma : hal->applied_wireless_ma) < 0;
+        rc |= apply_current_limit(hal, sens, dec->target_ma, cold);
+#else
         rc |= apply_current_limit(hal, sens, dec->target_ma, false);
+#endif
     }
     return rc;
 }

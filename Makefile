@@ -1,9 +1,10 @@
-VERSION ?= 1.4.0
+VERSION ?= 1.5.0
 ZIP_OUT := ChargePilot-tide_v$(VERSION).zip
 
-CORE_SRCS := src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/oplus.c src/op_control.c src/op_enum.c src/scene.c src/telemetry.c src/app_policy.c src/app_activity.c
-ALL_SRCS := $(CORE_SRCS) src/main.c
-HEADERS := src/node_io.h src/common.h src/exec_util.h src/config.h src/predictor.h src/engine.h src/hal.h src/oplus.h src/op_control.h src/scene.h src/telemetry.h src/app_policy.h src/app_activity.h
+CORE_SRCS := src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/oplus.c src/op_control.c src/op_enum.c src/scene.c src/cpu_temp.c src/telemetry.c src/app_policy.c src/app_activity.c
+ALL_SRCS := $(CORE_SRCS) src/main.c src/history.c
+ZSTD_CROSS ?= -lzstd
+HEADERS := src/tide_control.h src/tide_guard.h src/tide_pilot.h src/shadow.h src/thermal_observer.h src/history.h src/node_io.h src/common.h src/exec_util.h src/config.h src/predictor.h src/engine.h src/hal.h src/oplus.h src/op_control.h src/scene.h src/cpu_temp.h src/telemetry.h src/app_policy.h src/app_activity.h
 
 WARN_FLAGS := -Wall -Wextra -Werror
 FIXTURE_CSV := tests/fixtures/warsaw_oem_replay.csv
@@ -42,14 +43,16 @@ endif
 
 HOST_CFLAGS := -O2 $(WARN_FLAGS)
 
-.PHONY: all daemon test lint package clean
+.PHONY: all daemon test test-tide-daemon test-engine test-tide-guard test-thermal-quick lint package clean
 
 all: daemon
 
 daemon: module/bin/charged module/bin/app-sync-parser
 
-module/bin/charged: LINK_SRCS := $(ALL_SRCS)
-module/bin/charged: $(ALL_SRCS) $(HEADERS) src/static_stubs.c
+# Only explicitly marked beta packages may carry the wired pilot.
+PILOT_FLAG := $(shell grep -qx 'wiredPilot=1' module/module.prop && echo -DCP_WIRED_PILOT)
+module/bin/charged: LINK_SRCS := $(PILOT_FLAG) $(ALL_SRCS) $(ZSTD_CROSS)
+module/bin/charged: module/module.prop $(ALL_SRCS) $(HEADERS) src/static_stubs.c
 module/bin/app-sync-parser: LINK_SRCS := module/app-sync-parser.c
 module/bin/app-sync-parser: module/app-sync-parser.c src/static_stubs.c
 module/bin/charged module/bin/app-sync-parser:
@@ -65,13 +68,59 @@ lint:
 	done
 	@echo "PASS: all shell scripts passed sh -n"
 
-test: lint
+test-engine:
+	@mkdir -p "$(BUILD_EXEC_DIR)"
+	$(HOST_CC) $(HOST_CFLAGS) -DCP_LIMIT_TEST src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/oplus.c src/op_control.c src/op_enum.c src/scene.c tests/test_engine.c -lm -o "$(BUILD_EXEC_DIR)/test_engine"
+	TMPDIR="$(BUILD_EXEC_DIR)" "$(BUILD_EXEC_DIR)/test_engine"
+
+test-tide-guard:
+	@mkdir -p "$(BUILD_EXEC_DIR)"
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_tide_guard.c -lm -o "$(BUILD_EXEC_DIR)/test_tide_guard"
+	"$(BUILD_EXEC_DIR)/test_tide_guard"
+
+test-thermal-quick: test-tide-guard
+	@mkdir -p "$(BUILD_EXEC_DIR)"
+	$(HOST_CC) $(HOST_CFLAGS) tools/thermal_dynamic.c src/config.c src/engine.c src/predictor.c -lm -o "$(BUILD_EXEC_DIR)/thermal_dynamic"
+	python3 -B tools/test_thermal_dynamic.py --quick --loop "$(BUILD_EXEC_DIR)/thermal_dynamic"
+	$(HOST_CC) $(HOST_CFLAGS) tools/test_thermal_recovery.c -lm -o "$(BUILD_EXEC_DIR)/test_thermal_recovery"
+	"$(BUILD_EXEC_DIR)/test_thermal_recovery"
+
+# Separate from daemon/package: the pilot is not a production grant.
+.PHONY: test-wired-pilot
+test-wired-pilot:
+	@mkdir -p "$(BUILD_EXEC_DIR)"
+	$(HOST_CC) $(HOST_CFLAGS) -DCP_WIRED_PILOT -DCP_PILOT_TEST $(ALL_SRCS) -lzstd -lm -o "$(BUILD_EXEC_DIR)/charged_pilot"
+	TMPDIR="$(abspath $(BUILD_EXEC_DIR))" python3 -B tests/test_warsaw_pilot.py "$(BUILD_EXEC_DIR)/charged_pilot"
+	TMPDIR="$(abspath $(BUILD_EXEC_DIR))" python3 -B tests/test_mca.py "$(BUILD_EXEC_DIR)/charged_pilot"
+
+test-tide-daemon:
+	@mkdir -p "$(BUILD_EXEC_DIR)"
+	$(HOST_CC) $(HOST_CFLAGS) $(ALL_SRCS) -lzstd -lm -o "$(BUILD_EXEC_DIR)/charged_host"
+	$(HOST_CC) $(HOST_CFLAGS) -DCP_TIDE_FIXTURE $(ALL_SRCS) -lzstd -lm -o "$(BUILD_EXEC_DIR)/charged_fixture"
+	TMPDIR="$(abspath $(BUILD_EXEC_DIR))" python3 -B tests/test_tide_daemon.py "$(BUILD_EXEC_DIR)/charged_fixture" "$(BUILD_EXEC_DIR)/charged_host"
+
+test: lint test-tide-guard test-engine test-tide-daemon
+	python3 -B tests/test_release.py
 	@mkdir -p "$(BUILD_EXEC_DIR)"
 	$(HOST_CC) $(HOST_CFLAGS) src/predictor.c tests/test_predictor.c -lm -o "$(BUILD_EXEC_DIR)/test_predictor"
-	$(HOST_CC) $(HOST_CFLAGS) -DCP_LIMIT_TEST src/exec_util.c src/config.c src/predictor.c src/engine.c src/hal.c src/oplus.c src/op_control.c src/op_enum.c src/scene.c tests/test_engine.c -lm -o "$(BUILD_EXEC_DIR)/test_engine"
-	$(HOST_CC) $(HOST_CFLAGS) $(ALL_SRCS) -lm -o "$(BUILD_EXEC_DIR)/charged_host"
+	$(HOST_CC) $(HOST_CFLAGS) src/history.c tests/test_history.c -lzstd -o "$(BUILD_EXEC_DIR)/test_history"
+	$(HOST_CC) $(HOST_CFLAGS) src/cpu_temp.c tests/test_cpu_temp.c -o "$(BUILD_EXEC_DIR)/test_cpu_temp"
+	TMPDIR="$(BUILD_EXEC_DIR)" "$(BUILD_EXEC_DIR)/test_cpu_temp"
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_shadow.c -lm -o "$(BUILD_EXEC_DIR)/test_shadow"
+	"$(BUILD_EXEC_DIR)/test_shadow"
+	$(HOST_CC) $(HOST_CFLAGS) tools/thermal_loop.c src/config.c src/engine.c src/predictor.c -lm -o "$(BUILD_EXEC_DIR)/thermal_loop"
+	$(HOST_CC) $(HOST_CFLAGS) tools/thermal_dynamic.c src/config.c src/engine.c src/predictor.c -lm -o "$(BUILD_EXEC_DIR)/thermal_dynamic"
+	python3 -B tools/test_thermal_dynamic.py --loop "$(BUILD_EXEC_DIR)/thermal_dynamic"
+	$(HOST_CC) $(HOST_CFLAGS) tools/test_thermal_recovery.c -lm -o "$(BUILD_EXEC_DIR)/test_thermal_recovery"
+	"$(BUILD_EXEC_DIR)/test_thermal_recovery"
+	$(HOST_CC) $(HOST_CFLAGS) tools/thermal_replay.c -lm -o "$(BUILD_EXEC_DIR)/thermal_replay"
+	python3 -B tools/test_thermal_replay.py --replay "$(BUILD_EXEC_DIR)/thermal_replay" --daemon "$(BUILD_EXEC_DIR)/charged_host"
+	python3 -B tools/test_thermal_long.py
+	python3 -B tools/test_thermal_game.py --loop "$(BUILD_EXEC_DIR)/thermal_loop"
+	python3 -B tools/test_thermal_profile.py
+	python3 -B tools/test_thermal_joint.py
+	python3 tests/test_history.py "$(BUILD_EXEC_DIR)/charged_host" "$(BUILD_EXEC_DIR)/test_history"
 	"$(BUILD_EXEC_DIR)/test_predictor" "$(FIXTURE_CSV)"
-	TMPDIR="$(BUILD_EXEC_DIR)" "$(BUILD_EXEC_DIR)/test_engine"
 	TMPDIR="$(BUILD_EXEC_DIR)" sh tests/mock_loop_test.sh "$(BUILD_EXEC_DIR)/charged_host"
 	python3 tests/test_switch_guard.py "$(BUILD_EXEC_DIR)/charged_host"
 	python3 tests/test_oplus.py "$(BUILD_EXEC_DIR)/charged_host"
@@ -91,12 +140,7 @@ test: lint
 	TMPDIR="$(BUILD_EXEC_DIR)" "$(BUILD_EXEC_DIR)/test_app_activity"
 
 package: daemon module/bin/app-labels.jar
-	@rm -f "$(ZIP_OUT)"
-	@chmod 755 module/bin/charged module/service.sh module/uninstall.sh module/action.sh probe_device.sh 2>/dev/null || true
-	cd module && zip -r "../$(ZIP_OUT)" \
-		META-INF module.prop customize.sh service.sh uninstall.sh action.sh \
-		config.conf games.list bin/charged bin/app-sync-parser bin/app-labels.jar app-catalog.sh device-catalog.sh app-sync.sh profiles webroot charge-control.sh \
-		-x "runtime/*" "*.tmp" "*.DS_Store"
+	python3 -B tools/release.py "v$(VERSION)" "$(ZIP_OUT)" $(PACKAGE_EXTRA)
 	@ls -lh "$(ZIP_OUT)"
 
 clean:

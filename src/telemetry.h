@@ -5,13 +5,22 @@
 #include "config.h"
 #include "engine.h"
 #include "hal.h"
+#include "cpu_temp.h"
 
 typedef struct {
     char runtime_dir[CP_MAX_PATH];
     char status_path[CP_MAX_PATH];
     char history_path[CP_MAX_PATH];
     char log_path[CP_MAX_PATH];
+    cp_cpu_temp_t cpu;
+    const char *tide_phase;
+    int tide_cap_ma;
+#ifdef CP_WIRED_PILOT
+    bool pilot_device, pilot_ready;
+    bool pilot_authorized;
+#endif
     int history_rows;
+    bool archive_error;
     int mismatch_samples, mismatch_target;
     charge_src_t mismatch_source;
     char mismatch_protocol[32];
@@ -33,7 +42,7 @@ int telemetry_write_status(cp_telemetry_t *tel,
                            const char *fg_pkg);
 int telemetry_append_history(cp_telemetry_t *tel,
                              const sensor_snapshot_t *sens,
-                             const engine_decision_t *dec);
+                             const engine_decision_t *dec, const char *control, const char *extra);
 void telemetry_print_probe_json(const cp_hal_t *hal, const sensor_snapshot_t *sens);
 
 #endif /* CP_TELEMETRY_H */

@@ -138,8 +138,11 @@ mv "$d/new" "$d/old"
 printf 'PRED_HORIZON_S=120\nWALL_IDLE=450\n' > "$d/old/config.conf"
 cp "$cache" "$d/old/runtime/cloud-apps.tsv"; cp "$mod/app-rules.conf" "$d/old/"
 echo com.example.game > "$d/old/games.list"
+mkdir -p "$d/old/runtime/samples"
+printf 'row\n' > "$d/old/runtime/samples/current.csv"
 echo obsolete > "$d/old/runtime/service.pid"
 install_fixture; [ -f "$d/new/runtime/fresh-app-defaults" ] || fail 'lost fresh defaults'
+cmp "$d/old/runtime/samples/current.csv" "$d/new/runtime/samples/current.csv"
 cmp "$d/old/config.conf" "$d/new/config.conf" || fail 'overwrote existing horizon'
 cmp "$d/old/games.list" "$d/new/games.list"
 cmp "$cache" "$d/new/runtime/cloud-apps.tsv"; cmp "$mod/app-rules.conf" "$d/new/app-rules.conf"
@@ -151,5 +154,10 @@ for fail_copy in config.conf games.list app-rules.conf runtime/cloud-apps.tsv; d
   if install_fixture > "$d/migration.log" 2>&1; then fail "ignored failed $fail_copy copy"; fi
   grep -Fq "Failed to preserve $fail_copy" "$d/migration.log" || fail "wrong abort reason: $fail_copy"
 done
+unset fail_copy
+rm -rf "$d/new" "$d/old/runtime/samples"
+printf 'ts,temp_c,pred_c,wall_c,current_ma,target_ma,soc,state,src,power_mw\n123,42,43,43,500,500,45,thermal,wired,2000\n' > "$d/old/runtime/history.csv"
+install_fixture
+grep -qx '123,42,43,43,500,500,45,thermal,wired,2000,,,,,,,,,,,' "$d/new/runtime/samples/current.csv" || fail 'legacy samples lost'
 echo 'PASS: installer aborts on user data migration failures'
 echo 'PASS: app-sync import, retention, ABX (when available), supervisor lifecycle, and upgrades'

@@ -92,9 +92,9 @@
 
   function parseConfigText(txt) {
     var cfg = {
-      DRY_RUN: "0",
+      DRY_RUN: "0", THERMAL_SHADOW: "0",
       CHARGE_MODE: "thermal",
-      POLL_SEC: "3",
+      POLL_SEC: "1",
       UNPLUG_POLL_SEC: "15",
       WALL_IDLE: "430",
       WALL_SCREEN_ON: "400",
@@ -153,6 +153,7 @@
       }
       cfg[k] = v;
     }
+    cfg.POLL_SEC = "1";
     return cfg;
   }
 
@@ -192,7 +193,7 @@
       const sample = k => cols[k]?.trim() && Number.isFinite(Number(cols[k])) ? Number(cols[k]) : null;
       rows.push({
         ts: Number(cols[0]), state: cols[7] || null, source: cols[8] || null,
-        temp: Number(cols[1]) || 0,
+        temp: Number(cols[1]) || 0, cpu: cpuTemp(sample(21)),
         pred: cols[8] === "none" ? null : sample(2),
         wall: cols[8] === "none" ? null : sample(3),
         curr: cols[4] && Number.isFinite(Number(cols[4])) ? Number(cols[4]) : null,
@@ -259,6 +260,7 @@
   }
   function syncExact(key) { $("exact-"+key).value = String(Number($("cfg-"+key).value) / exactScales[key]); }
   function populateConfigUI(cfg) {
+    $("cfg-shadow").checked = cfg.THERMAL_SHADOW === "1";
     $("quick-dry-run").checked = cfg.DRY_RUN === "1";
     $("quick-bypass-manual").checked = cfg.BYPASS_MANUAL === "1";
 
@@ -323,12 +325,13 @@
 
   }
 
-  const UI_VERSION = "1.4.0";
-  const signals = {hold: "保持", tighten_upper: "实温触发收紧", tighten_forecast: "预测触发收紧", relax_candidate: "可尝试回升"};
+  const UI_VERSION = "1.5.0";
+  const signals = {hold: "保持", tighten_rise: "持续升温，提前收紧", tighten_upper: "实温触发收紧", tighten_forecast: "预测触发收紧", relax_candidate: "可尝试回升"};
   const outcomes = {blocked:"初始状态或节点未确认，未写入", enable_ok: "开启命令成功", disable_ok: "关闭命令成功", enable_failed: "开启失败", disable_failed: "关闭失败", none: "尚未调用"};
   const currentResults = {retained:"保护期间保留较低上限", step_readback:"原厂档位已回读", step_pending:"等待档位回读", no_svooc:"未下发 SuperVOOC 档位", deferred: "等待旁路关闭，保留较低上限", idle: "未下发", observe: "仅观察", unsupported: "无可写节点", failed: "写入失败", ok: "已处理（旧版未分层）", unconfirmed: "命令已发送，回读未确认"};
   const ma = n => Number.isFinite(n) && n > 0 ? n + " mA" : "—";
   const signed = n => (n > 0 ? "+" : "") + n;
+  const cpuTemp = n => Number.isFinite(n) && n >= 5 && n <= 130 ? n : null;
   const temp = n => Number.isFinite(n) ? n.toFixed(1) + " °C" : "—";
   let appStats = {state: "waiting"};
 
@@ -454,6 +457,21 @@
     if (!missing && !historical && s.oplus?.raw_valid)
       configured.push(["电池电流原值", String(s.raw_current)], ["节点单位", "未标定 · 原值不换算功率"]);
     const live = !missing && !historical;
+    if (!historical && typeof s.tide_phase === "string") {
+      const phases = {off:"未开启", idle:"等待接入", warming:"仅观察 · 采样预热", observe:"仅观察 · 不控制电流",
+        paused:"暂停观察", missing:"采样中断", control:"模拟限流", gap:"模拟失联保护", rebuild:"模拟恢复预热",
+        yielded:"已让权", locked:"保护锁定"};
+      const phase = s.tide_phase;
+      // WIRED_PILOT_BEGIN
+      if (s.tide_pilot_authorized === true) phases.pilot = "有线实控内测";
+      // WIRED_PILOT_END
+      const trial = ["control", "gap", "rebuild", "pilot"].includes(phase);
+      const confirmed = s.effective_dry_run === false && Number.isSafeInteger(s.tide_cap_ma) &&
+        s.tide_cap_ma > 0 && s.tide_cap_ma <= 25000 && (phase === "gap" ||
+          (active && s.limit_check === "match" && s.target_ma === s.tide_cap_ma));
+      const label = Object.prototype.hasOwnProperty.call(phases, phase) ? phases[phase] : "状态未知";
+      configured.push(["潮汐温控", !trial ? label : confirmed ? `${label} · ${ma(s.tide_cap_ma)}` : "未确认"]);
+    }
     const layered = live && active && !s.oplus && typeof s.limit_writable === "boolean";
     if (live && active && !s.oplus) {
       if (node) configured.push(["节点含义", role], ["节点原值", rawValid ?
@@ -499,9 +517,14 @@
       ["最近旁路命令", live ? outcomes[s.bypass_result] : "—"], ["请求停充", bool(s.want_charge_stop)],
       ...(live && s.stop_check ? [["旁路回读核对", checks[s.bypass_check]], ["最近停充命令", outcomes[s.stop_result]],
         ["停充回读核对", checks[s.stop_check]]] : [["停充命令记录", bool(s.applied_stop)]])]);
+    if (s.archive_error) $("diag-limit-note").textContent += " 采样归档异常，请检查剩余空间；历史可能存在缺口。";
     const trend = active && Number.isFinite(s.slope_c_min) ? signed(s.slope_c_min.toFixed(2)) + " °C/分" : "—";
     const step = active && s.thermal_limit_ma > 0 && Number.isFinite(s.thermal_step_ma) ? signed(s.thermal_step_ma) + " mA" : "—";
-    grid("diag-thermal", [["电池温度", missing ? "—" : temp(s.temp_c)], ["温度趋势", trend],
+    const cpu = live ? cpuTemp(s.cpu_temp_c) : null;
+    const zone = cpu != null && Number.isInteger(s.cpu_zone) && s.cpu_zone >= 0 && s.cpu_zones_valid > 0
+      ? `thermal_zone${s.cpu_zone} · ${s.cpu_zones_valid} 个有效` : "—";
+    grid("diag-thermal", [["电池温度", missing ? "—" : temp(s.temp_c)], ["电池温度趋势", trend],
+      ["处理器温度", temp(cpu)], ["CPU 温区", zone],
       [s.pred_horizon_s ? s.pred_horizon_s + " 秒预测" : "预测温度", active ? temp(s.pred_temp_c) : "—"],
       ["温控判定温度", active ? temp(s.control_temp_c) : "—"],
       ["温控信号", active ? signals[s.pred_signal] : "—"], ["当前温墙", active ? temp(s.active_wall_c) : "—"], ["硬保护", temp(s.hard_cutoff_c)],
@@ -567,12 +590,36 @@
     if (result.errno) await execCmd(`rm -f '${tmp}'`);
     return result;
   }
+  function warsawDevice(s) {
+    return s?.device === "warsaw" && s.model === "M332BF";
+  }
+
+  async function warsawCheck(status) {
+    if (!warsawDevice(status)) return null;
+    const reply = await execCmd(`sh '${MODDIR}/device-catalog.sh' warsaw-check`, 5000);
+    if (reply.errno) return null;
+    const fields = (reply.stdout || "").trim().split(/\r?\n/);
+    const [firmware, usb, qi, wired, wireless, endUsb, endQi, end] = fields;
+    if (fields.length !== 8 || end !== "." || firmware.length > 64 ||
+        !/^OS\d+(?:\.[A-Z0-9]+)+$/.test(firmware) ||
+        ![usb, qi, endUsb, endQi].every(v => /^[01?]$/.test(v)) ||
+        ![wired, wireless].every(v => /^(?:\?|\d{1,10})$/.test(v))) return null;
+    const source = usb !== endUsb || qi !== endQi ? "changed" :
+      ({"10":"wired", "01":"wireless", "00":"offline", "11":"dual"})[usb + qi] || "unknown";
+    const raw = source === "wired" ? wired : source === "wireless" ? wireless : null;
+    return {firmware, source, online_before:[usb,qi], online_after:[endUsb,endQi],
+      wired_raw:wired === "?" ? null : Number(wired), wireless_raw:wireless === "?" ? null : Number(wireless),
+      active_readback:raw === null || raw === "?" ? "unknown" : Number(raw) === 0 ? "zero" : "positive"};
+  }
+
   async function exportDiagnostics() {
     const button = $("btn-export-diag"), note = $("diag-export-state");
     if (button.disabled) return;
     button.disabled = true;
     note.textContent = "正在读取采样与策略记录…";
     const include = $("diag-include-app").checked;
+    const checkWarsaw = $("diag-warsaw").checked && !$("diag-warsaw-row").hidden;
+    $("diag-warsaw").checked = false;
     try {
       if (profiles && await profiles.ensureLoaded() && appStats.state === "labels") {
         note.textContent = "正在等待名称统计，最长 5 秒…";
@@ -587,7 +634,7 @@
         delete status.fg_pkg; delete status.profile_pkg;
         if (status.reason) status.reason = status.reason.split(":")[0];
       }
-      const rows = parseHistoryCsv(history.errno ? "" : history.stdout).map(r => ({ts: r.ts, temp_c: r.temp, pred_c: r.pred,
+      const rows = parseHistoryCsv(history.errno ? "" : history.stdout).map(r => ({ts: r.ts, temp_c: r.temp, cpu_temp_c: r.cpu, pred_c: r.pred,
         wall_c: r.wall, current_ma: r.curr, target_ma: r.target > 0 ? r.target : null, soc: r.soc, state: r.state, source: r.source,
         power_mw: r.power == null ? null : Math.round(r.power * 1000)}));
       const snapshot = {schema: 2, exported_at: new Date().toISOString(), versions: versions(status), status,
@@ -595,10 +642,36 @@
         history: rows, policy_events: policyEvents(lines),
         log_tail: lines.slice(-60).map(line => line.replace(/(reason=\S+?):\S+/g, "$1")),
         unavailable: [!status && "status", !configReady && "config", history.errno && "history", log.errno && "log"].filter(Boolean)};
-      const path = "/sdcard/Download/charge_pilot_diag_" + Date.now() + ".json";
+      if (checkWarsaw) {
+        const check = await warsawCheck(status).catch(() => null);
+        if (check) snapshot.warsaw_check = check;
+        else snapshot.unavailable.push("warsaw_check");
+      }
+      const base = "/sdcard/Download/charge_pilot_diag_" + Date.now();
+      const path = base + ".json", archive = base + ".csv.zst";
+      const partial = archive + ".partial";
+      note.textContent = "正在导出全部历史采样…";
+      // Stream on-device, never carry the complete history through Binder.
+      const full = await execCmd(`if [ -d '${MODDIR}/runtime/samples' ]; then ` +
+        `if '${MODDIR}/bin/charged' --help 2>&1 | grep -q -- '--export-history' && ` +
+        `'${MODDIR}/bin/charged' --moddir '${MODDIR}' --export-history > '${partial}' && ` +
+        `mv -f '${partial}' '${archive}'; then echo saved; else rm -f '${partial}'; exit 1; fi; fi`);
+      if (full.errno) throw Error("完整采样写入失败，请检查存储空间和权限");
+      const saved = full.stdout?.trim() === "saved";
+      snapshot.history_archive = saved ? archive.split("/").pop() : null;
+      if (!saved) snapshot.unavailable.push("history_archive");
       const result = await saveSnapshot(path, JSON.stringify(snapshot));
-      if (result.errno) throw Error(result.stderr || "写入失败");
-      note.textContent = `已导出 ${rows.length} 个采样点、${snapshot.policy_events.length} 条策略记录至 ${path}`;
+      if (result.errno) {
+        if (saved) await execCmd(`rm -f '${archive}'`);
+        throw Error(result.stderr || "写入失败");
+      }
+      note.textContent = saved ? `已导出 ${path} 和同名 .csv.zst 全部已保存采样。` : `仅导出 ${path}，尚无历史归档。`;
+      if (checkWarsaw) {
+        const result = snapshot.warsaw_check?.active_readback;
+        note.textContent += result === "positive" ? " 已附 MCA 读数，不代表限流生效。" :
+          result === "zero" ? " 当前通道读数为零，不能作为恢复基线。" : " 未取得明确的供电通道或读数。";
+      }
+      if (status?.archive_error) note.textContent += " 归档异常，采样可能不完整。";
       $("diag-include-app").checked = false;
     } catch (error) { note.textContent = "导出失败：" + error.message; }
     finally { button.disabled = false; showToast(note.textContent); }
@@ -644,6 +717,32 @@
     return action;
   }
 
+  // WIRED_PILOT_BEGIN
+  function pilotReady(s) {
+    const age = Math.floor(Date.now()/1000) - s?.ts;
+    return s?.tide_pilot_ready === true && s.version === UI_VERSION && s.running === true && s.tide_pilot_authorized === false &&
+      Number.isSafeInteger(s.pid) && s.pid > 0 && Number.isSafeInteger(s.ts) && age >= 0 && age <= 5 &&
+      s.source === "wired" && s.state === "thermal" && s.sample_valid === true && s.current_valid === true &&
+      s.effective_dry_run === false && s.limit_check === "match" && s.target_ma > 1000 &&
+      s.wired_readback === s.target_ma * ({uA:1000,mA:1}[s.hal?.wired_unit] || NaN);
+  }
+
+  function renderPilot(s, historical) {
+    const active = s.tide_pilot_authorized === true;
+    const ready = pilotReady(s);
+    $("pilot-panel").hidden = typeof s.tide_pilot_authorized !== "boolean";
+    if (!ready) $("pilot-ok").checked = false;
+    $("pilot-start").disabled = !ready || !$("pilot-ok").checked;
+    $("pilot-consent").hidden = $("pilot-start").hidden = active;
+    $("pilot-stop").hidden = !active;
+    const confirmed = !historical && s.tide_phase === "pilot" && s.limit_check === "match" &&
+      s.tide_cap_ma === s.target_ma && s.target_ma > 0 && s.target_ma <= 25000;
+    $("pilot-note").textContent = active ? (confirmed ? `已授权 · 已回读 ${s.tide_cap_ma} mA` :
+      "已授权 · 当前未确认接管，等待有效有线通道") : ready ? "可开启 · 授权在重启后保留，可随时撤销" :
+      "未运行 · 需要明确有线供电、动态温控及已确认的线性限流通道";
+  }
+
+  // WIRED_PILOT_END
   function renderStatus(s) {
     if (!s) return;
     const app = s.profile_pkg ? (profiles?.displayName(s.profile_pkg) || s.profile_pkg) : "全局默认";
@@ -668,6 +767,9 @@
     var ageSec = (s.ts && Number(s.ts) > 1000000000) ? (nowSec - Number(s.ts)) : 0;
     var stale = Boolean(s.running && (!Number.isFinite(s.ts) || s.ts <= 1000000000 || ageSec > 60 || ageSec < 0));
     var historical = stale || !s.running;
+    // WIRED_PILOT_BEGIN
+    renderPilot(s, historical);
+    // WIRED_PILOT_END
     var sampleMissing = s.state === "sensor_missing" || s.sample_valid === false;
     if (stale) {
       var mins = Math.max(1, Math.floor(ageSec / 60));
@@ -723,6 +825,7 @@
     }
 
     $("m-temp").textContent = !sampleMissing && Number.isFinite(s.temp_c) ? s.temp_c.toFixed(1) + " °C" : "—";
+    $("m-cpu").textContent = sampleMissing || historical ? "—" : temp(cpuTemp(s.cpu_temp_c));
     $("m-pred").textContent =
       sampleMissing || s.source === "none" || !Number.isFinite(s.pred_temp_c) ? "—" : "预测: " + temp(s.pred_temp_c) + (Number.isFinite(s.slope_c_min) ? " (" + s.slope_c_min.toFixed(2) + "°C/分)" : "");
     var currentAvailable = !sampleMissing && s.current_valid !== false && Number.isFinite(s.current_ma);
@@ -839,14 +942,20 @@
     if (!svg) return;
     if (!rows || rows.length < 2) {
       svg.innerHTML = '<text x="180" y="88" text-anchor="middle" fill="#94a3b8" font-size="12">采样 2 点以上后显示曲线</text>';
+      $("cpu-svg").innerHTML = '<text x="180" y="88" text-anchor="middle">等待处理器温度样本</text>';
       $("power-svg").innerHTML = '<text x="180" y="88" text-anchor="middle">等待功率样本</text>';
       $("chart-meta").textContent = "当前样本数: " + (rows ? rows.length : 0);
       return;
     }
 
-    var now = rows[rows.length-1].ts, start = now - 300;
-    rows = rows.filter(function(r){return r.ts >= start && r.ts <= now;});
-    var x = function(t){return 38+(t-start)*282/300;};
+    var now = rows[rows.length-1].ts;
+    rows = rows.filter(function(r){return r.ts >= now-300 && r.ts <= now;});
+    // The rolling cache holds only ~2 minutes of one-second samples.
+    const age = now - Math.min(...rows.map(r=>r.ts));
+    const span = age <= 30 ? 30 : age <= 60 ? 60 : age <= 120 ? 120 : 300;
+    const start = now - span, tick = span === 30 ? 5 : span === 300 ? 60 : span/4;
+    const duration = s => s%60 ? s+'秒' : s/60+'分';
+    var x = function(t){return 38+(t-start)*282/span;};
     function draw(node,left,right,min,max,imax,series){
       var y=function(v){return 128-(v-min)*106/(max-min);};
       var markup='<text x="5" y="12">'+left+'</text><text x="355" y="12" text-anchor="end">'+right+'</text>';
@@ -856,18 +965,31 @@
         if(imax) markup+='<text x="325" y="'+(py+3)+'">'+Number((i*imax/4).toFixed(1))+'</text>';
       }
       if(min<0&&max>0) markup+='<path d="M38 '+y(0)+'H320" stroke="var(--muted)" stroke-dasharray="3 3"/>';
-      for(var m=0;m<=5;m++) markup+='<text x="'+x(start+m*60)+'" y="151" text-anchor="middle">'+(m===5?'最新':'−'+(5-m)+'分')+'</text>';
-      series.forEach(function(line){
-        var path='',last=null;rows.forEach(function(r){var v=line[0](r);if(v==null||!Number.isFinite(v)){last=null;return;}path+=(last===null||r.ts-last>60?' M':' L')+x(r.ts).toFixed(1)+' '+y(v).toFixed(1);last=r.ts;});
-        markup+='<path d="'+path+'" fill="none" stroke="'+line[1]+'" stroke-width="2"/>';
+      for(let s=span;s>=0;s-=tick) markup+='<text x="'+x(now-s)+'" y="151" text-anchor="middle">'+(s?'−'+duration(s):'最新')+'</text>';
+      series.forEach(function([get,color,gap=60]){
+        let path='', last=null;
+        for (const r of rows) {
+          const v=get(r);
+          if (!Number.isFinite(v)) { last=null; continue; }
+          const move=last===null || r.ts<=last || r.ts-last>gap;
+          path+=(move?' M':' L')+x(r.ts).toFixed(1)+' '+y(v).toFixed(1);
+          // A round zero-length stroke keeps isolated readings visible across gaps.
+          if (move) path+='h0';
+          last=r.ts;
+        }
+        markup+='<path d="'+path+'" fill="none" stroke="'+color+'" stroke-linecap="round" stroke-width="2"/>';
       });node.innerHTML=markup;
     }
     var lo=Math.min(30,...rows.map(r=>Math.min(r.temp,r.pred ?? r.temp))),hi=Math.max(42,...rows.map(r=>Math.max(r.temp,r.pred ?? r.temp,r.wall ?? r.temp))), imax=Math.max(2,...rows.map(r=>Math.abs(r.curr)/1000));
     draw(svg,'°C','A',lo,hi,imax,[[r=>r.temp,'var(--temp)'],[r=>r.pred,'var(--pred)'],[r=>r.curr === null ? null : lo+Math.abs(r.curr)/1000/imax*(hi-lo),'var(--curr)'],[r=>r.wall,'var(--wall)']]);
+    const cpu=$("cpu-svg"), degrees=rows.map(r=>r.cpu).filter(Number.isFinite);
+    if (degrees.length < 2) cpu.innerHTML='<text x="180" y="88" text-anchor="middle">暂无足够的 CPU 温度样本</text>';
+    else draw(cpu,'°C','',Math.floor(Math.min(...degrees))-2,Math.ceil(Math.max(...degrees))+2,0,[[r=>r.cpu,'var(--cpu)',1]]);
     var power=$("power-svg"), watts=rows.map(r=>r.power).filter(Number.isFinite);
     if (watts.length < 2) power.innerHTML='<text x="180" y="88" text-anchor="middle">等待新版本功率样本</text>';
     else draw(power,'W','',Math.min(-5,...watts),Math.max(10,...watts),0,[[r=>r.power,'var(--power)']]);
-    $("chart-meta").textContent="最近 5 分钟 · " + rows.length + " 个采样点 · 截至 " + new Date(now * 1000).toLocaleTimeString("zh-CN", {hour12:false});
+    const windowLabel = span < 60 ? span + " 秒" : span/60 + " 分钟";
+    $("chart-meta").textContent="最近 " + windowLabel + " · " + rows.length + " 个采样点 · 截至 " + new Date(now * 1000).toLocaleTimeString("zh-CN", {hour12:false});
   }
 
   var configQueue = Promise.resolve(), configReady = false, configLoading = null;
@@ -983,7 +1105,7 @@
         showVerdict("未收到守护进程状态，暂不能判断充电情况。", true);
         $("diag-reason").textContent = "暂无状态数据";
         ["diag-code","diag-values","diag-device-kv","diag-cap-tbody","diag-bypass","diag-thermal","diag-match","diag-limit-note"].forEach(function (id) { $(id).textContent = ""; });
-        ["m-temp","m-pred","m-curr","m-power","m-voltage","m-target","m-wall","m-soc","m-scene"].forEach(function (id) { $(id).textContent = "—"; });
+        ["m-temp","m-cpu","m-pred","m-curr","m-power","m-voltage","m-target","m-wall","m-soc","m-scene"].forEach(function (id) { $(id).textContent = "—"; });
       } else $("current-rule").disabled = false;
       updateChargeButton();
       if (currentTab === "tab-diag" && Date.now() - lastLogRefresh > 10000) refreshLog();
@@ -1025,15 +1147,17 @@
         }
       }
       if (currentTab === "tab-diag") { $("override-details").open = false; populateOverride(state.config); }
+      if (currentTab === "tab-history") historyPanel?.leave();
       currentTab = target;
       document.querySelectorAll(".tab-btn").forEach(function (b) {
-        const t = b.getAttribute("data-tab"), active = t === target || (t === "tab-scenes" && target === "tab-thermal");
+        const t = b.getAttribute("data-tab"), active = t === target || (t === "tab-home" && target === "tab-history") || (t === "tab-scenes" && target === "tab-thermal");
         b.classList.toggle("active", active);
         b.setAttribute("aria-pressed", String(active));
       });
       document.querySelectorAll(".tab-panel").forEach(function (p) { p.classList.toggle("active", p.id === target); });
       window.scrollTo?.(0, 0);
       if (target === "tab-home") pollTelemetry();
+      if (target === "tab-history") historyPanel?.open();
       if (target === "tab-diag") { refreshLog(); if (profiles) void profiles.ensureLoaded(); }
       if (target === "tab-scenes" && profiles) await profiles.ensureLoaded();
       return true;
@@ -1112,6 +1236,7 @@
   }
   function globalPatch() {
       return Object.assign(thermalPatch(), {
+        THERMAL_SHADOW: $("cfg-shadow").checked ? "1" : "0",
         DRY_RUN: $("quick-dry-run").checked ? "1" : "0",
         CHARGE_MODE: globalMode,
         BYPASS_MANUAL: $("quick-bypass-manual").checked ? "1" : "0",
@@ -1196,17 +1321,35 @@
       settingSummaries();
     });
     $("tab-thermal").addEventListener("change", settingSummaries);
-    for (const kind of ["temp", "power"]) {
+    for (const kind of ["temp", "cpu", "power"]) {
       $("plot-" + kind).addEventListener("click", function () {
-        for (const key of ["temp", "power"]) {
+        for (const key of ["temp", "cpu", "power"]) {
           $(key + "-panel").hidden = key !== kind;
           $("plot-" + key).classList.toggle("active", key === kind);
           $("plot-" + key).setAttribute("aria-pressed", String(key === kind));
         }
       });
     }
+    // WIRED_PILOT_BEGIN
+    $("pilot-ok").addEventListener("change", () => {
+      $("pilot-start").disabled = !$("pilot-ok").checked || !pilotReady(state.status);
+    });
+    async function pilotCommand(start) {
+      const s = state.status;
+      if (start && (!$("pilot-ok").checked || !pilotReady(s))) return;
+      $("pilot-ok").checked = false;
+      $("pilot-start").disabled = true;
+      const command = start ? `adaptive-v1 ${s.pid} ${s.ts}\n` : "stop\n";
+      const result = await writeFileAtomic(MODDIR + "/runtime/tide.request", command, 5000);
+      showToast(result.errno ? "请求失败，请核对状态" : "已提交，请核对授权状态和节点回读");
+    }
+    $("pilot-start").addEventListener("click", () => pilotCommand(true));
+    $("pilot-stop").addEventListener("click", () => pilotCommand(false));
+    // WIRED_PILOT_END
     $("export-open").addEventListener("click", function () {
       $("diag-include-app").checked = false;
+      $("diag-warsaw-row").hidden = !warsawDevice(state.status);
+      $("diag-warsaw").checked = false;
       $("export-sheet").showModal();
     });
     $("export-cancel").addEventListener("click", function () { $("export-sheet").close(); });
@@ -1338,9 +1481,11 @@
     state: state
   };
 
-  var compat = null, opMonitor = null;
+  var compat = null, opMonitor = null, historyPanel = null;
   function boot() {
     bindEvents();
+    if (window.mountHistory) historyPanel = window.mountHistory({moddir:MODDIR, exec:execCmd, navigate,
+      cleared: () => { lastChartText = null; state.history = []; renderChart([]); }});
     if (window.mountOplus) opMonitor = window.mountOplus({
       getStatus: () => state.status, grid, moddir: MODDIR, version: UI_VERSION,
       openDiagnostics: () => navigate("tab-diag"), exec: cmd => execCmd(cmd, 15000),

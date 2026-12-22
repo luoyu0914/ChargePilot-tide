@@ -9,6 +9,7 @@ typedef enum {
     PRED_HOLD = 0,
     PRED_TIGHTEN_UPPER,
     PRED_TIGHTEN_FORECAST,
+    PRED_TIGHTEN_RISE,
     PRED_RELAX_CANDIDATE
 } pred_signal_t;
 

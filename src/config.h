@@ -9,6 +9,7 @@ typedef enum { GAME_POLICY_BYPASS, GAME_POLICY_CURRENT } game_policy_t;
 typedef struct {
     /* Runtime & polling */
     int dry_run;
+    bool thermal_shadow;
     charge_mode_t charge_mode;
     int poll_sec;
     int unplug_poll_sec;

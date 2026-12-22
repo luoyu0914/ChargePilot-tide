@@ -81,3 +81,20 @@ grep -Fxq "$(printf 'battery/cool_down\twbit\t3')" "$d/out"
 CP_SYSFS_ROOT="$d" sh "$root/module/device-catalog.sh" sample > "$d/out"
 if grep -E 'cool_down|serial_number' "$d/out"; then exit 1; fi
 echo 'PASS: PJX local extra readings are separate from uploadable samples'
+
+mca=$d/sys/devices/platform/soc/soc:mca_charger_thermal
+mkdir -p "$mca"
+printf 'OS4.0.100.1.XHPCNXM\n' > "$d/mock_firmware"
+printf '0\n' > "$mca/wired_chg_curr"
+printf '500000\n' > "$mca/wireless_chg_curr"
+CP_SYSFS_ROOT="$d" sh "$root/module/device-catalog.sh" warsaw-check > "$d/out"
+[ "$(paste -sd, "$d/out")" = 'OS4.0.100.1.XHPCNXM,1,0,0,500000,1,0,.' ]
+printf 'invalid\n' > "$ps/usb/online"
+rm "$mca/wired_chg_curr"
+CP_SYSFS_ROOT="$d" sh "$root/module/device-catalog.sh" warsaw-check > "$d/out"
+[ "$(paste -sd, "$d/out")" = 'OS4.0.100.1.XHPCNXM,?,0,?,500000,?,0,.' ]
+CP_SYSFS_ROOT="$d" sh "$root/module/device-catalog.sh" sample > "$d/out"
+if grep -q XHPCNXM "$d/out"; then exit 1; fi
+printf 'OS4.0 private\n' > "$d/mock_firmware"
+if CP_SYSFS_ROOT="$d" sh "$root/module/device-catalog.sh" warsaw-check; then exit 1; fi
+echo 'PASS: warsaw local firmware and MCA readings never enter public samples'

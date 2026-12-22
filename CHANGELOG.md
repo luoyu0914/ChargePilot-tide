@@ -2,6 +2,14 @@
 
 All notable changes to **ChargePilot** (by `luoyi0914 & Gemini`) are documented in this file.
 
+## [v1.6.0-rc.1](https://github.com/luoyu0914/ChargePilot-tide/releases/tag/v1.6.0-rc.1) - 候选版（150）
+
+- 与正式版共用策略基线，用于升级、采样与稳定性验收。已移除 Beta 的潮汐实控入口，切换前请先撤销授权并核对恢复。
+
+## [v1.6.0-beta.1](https://github.com/luoyu0914/ChargePilot-tide/releases/tag/v1.6.0-beta.1) - 测试版（149）
+
+- 可在已控制且回读匹配的线性有线通道上主动授权潮汐自适应控制，会真实写入。仅供全程看护的测试者使用。自动探测不授权，未开放未知通道首次写入。
+
 ## [v1.5.0](https://github.com/luoyu0914/ChargePilot-tide/releases/tag/v1.5.0) - 正式版（148）
 
 - 充电时按秒采样，历史记录分段压缩为 Zstd，支持在诊断中导出。覆盖升级保留已有采样和用户配置，不迁移内测控制请求或授权。

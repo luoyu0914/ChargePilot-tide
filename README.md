@@ -11,6 +11,14 @@ Android Root 充电管理模块，支持 KernelSU、APatch 和 Magisk。通过�
 
 **[下载 v1.5.0 正式版](https://github.com/luoyu0914/ChargePilot-tide/releases/download/v1.5.0/ChargePilot-tide_v1.5.0.zip) · [所有版本](https://github.com/luoyu0914/ChargePilot-tide/releases) · [用户使用教程](docs/USER_GUIDE.md) · [离线教程 HTML](docs/USER_GUIDE.html) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/luoyu0914/ChargePilot-tide/issues)**
 
+| 渠道 | 推荐人群 | 潮汐温控 |
+|---|---|---|
+| [v1.5.0 正式版（148）](https://github.com/luoyu0914/ChargePilot-tide/releases/tag/v1.5.0) | 日常使用 | 只观察，不接管原有策略 |
+| [v1.6.0-beta.1（149）](https://github.com/luoyu0914/ChargePilot-tide/releases/tag/v1.6.0-beta.1) | 全程看护的有线测试 | 已有可控线性通道可主动授权真实升降流，不为未知节点提供首次写入 |
+| [v1.6.0-rc.1（150）](https://github.com/luoyu0914/ChargePilot-tide/releases/tag/v1.6.0-rc.1) | 升级、采样和稳定性验收 | 不含 Beta 实控入口 |
+
+三者是同一个模块，不能并装。正式通道不推送预发布；测试通道指向 RC。Beta 用户如需继续实控测试，请勿升级 RC。切换前撤销实验授权、核对恢复并导出快照，覆盖安装后重启。预发布版不会自动降级到版本码更低的正式版。
+
 > **升级前请注意**：此前只靠自动探测控制充电的设备，升级后将进入仅观察模式。请在「诊断 → 设备适配中心」核对本机状态，或查看[机型适配库](https://tide.luoyi0914.cn/)。
 
 ## WebUI 常用操作
@@ -121,7 +129,7 @@ flowchart TD
 - [实控准入检查](tools/thermal_loop.md#实控准入检查)在 3312 组合成工况下比较五种策略。两条长趋势候选均未通过历史息屏对照，只保留离线测试，不改变实机控制。
 - [积热保护复查](tools/thermal_loop.md#积热保护复查)在 RC.18 保护链上保留失联前的积热估算，恢复时不用等待完整采样窗就能降流。通过 3312 组合成工况的相对检查，仍有超墙和充电速度代价，未接入实机。
 - [模拟通道接管](tools/thermal_loop.md#模拟通道接管)用临时文件验证潮汐限流、回读、失联、外部接管和撤销。`make test-engine` 可单独复查；没有为真实机型开启潮汐实控。
-- `CP_WIRED_PILOT` 仅限独立内测包（安装标记 `wiredPilot=1`），普通构建不编译。不限机型和固件。安装与运行均需 Root，要求 USB 明确在线，无无线供电，动态温控已通过本地配置或明确覆写持有线性电流节点（mA 或 uA）。自动探测、档位接口、零值或未确认的通道不能启动。Root 不保证原厂可恢复。诊断页授权不计时，仅保留同一后端、路径、单位及上限的偏好，重启和拔插后重新核验，可随时撤销。安装新包需重新授权。不限制固定比例，在原策略上限内调节，原厂接管时让权。用 `make test-wired-pilot` 在模拟文件上复核。
+- `CP_WIRED_PILOT` 仅限明确标记的 Beta 包（安装标记 `wiredPilot=1`），普通构建不编译。不限机型和固件。安装与运行均需 Root，要求 USB 明确在线，无无线供电，动态温控已通过本地配置或明确覆写持有线性电流节点（mA 或 uA）。自动探测、档位接口、零值或未确认的通道不能启动。Root 不保证原厂可恢复。诊断页授权不计时，仅保留同一后端、路径、单位及上限的偏好，重启和拔插后重新核验，可随时撤销。安装新包需重新授权。不限制固定比例，在原策略上限内调节，原厂接管时让权。用 `make test-wired-pilot` 在模拟文件上复核。
 - `python3 tools/import_reported.py approved.json` 从获准公开、未撤回的脱敏名单生成离线候选索引（全量替换）。输入为仅含 `device`、`model` 的对象数组。候选不代表网站已公开，不改变 HAL 及授权。
 - [守护进程隔离验证](tools/thermal_loop.md#守护进程隔离验证)用 `make test-tide-daemon` 对照普通构建与模拟构建，复查冷启动、失读恢复、重启和拔插。普通构建的潮汐开关仍仅用于观察。
 - `warsaw / M332BF` 在「诊断 → 导出快照」可单次勾选附上固件版本和 MCA 读数。仅本地 JSON 增加 `warsaw_check`，不进入公开适配报告。读取节点前后各采一次 USB/无线在线值，顺序为 `[USB, 无线]`。缺失记为 `?`，前后变化、双路在线、未接电或无法确认时不选通道。原始值不是电池实测电流，也不证明控制或恢复有效；零值不能作为恢复基线。
